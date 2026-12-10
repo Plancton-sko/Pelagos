@@ -1,16 +1,15 @@
-version: '3.8'
-
 services:
-  palagos-server:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: palagos-relay-server
+  palagos-relay:
+    build: .
     restart: unless-stopped
-    ports:
-      - "8080:8080"
     volumes:
-      - tor_data:/var/lib/tor
+      - tor_data:/var/lib/tor        # onion service key: keeps the .onion address stable
+      - palagos_data:/var/lib/palagos # queued packets survive restarts
+    # Reachable through its .onion address only. To also serve clients on your LAN
+    # (without Tor's anonymity), publish the port:
+    # ports:
+    #   - "8080:8080"
 
 volumes:
   tor_data:
+  palagos_data:

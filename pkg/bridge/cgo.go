@@ -1,183 +1,87 @@
+// Command bridge builds Palagos as a C library for native apps (Flutter/Dart FFI, Swift, Kotlin,
+// C++):
+//
+//	go build -buildmode=c-shared -o libpalagos.so ./pkg/bridge
+//
+// The library runs the engine in-process and serves the same HTTP API as `palagos serve` on a
+// random loopback port; the app talks to it with any HTTP client.
 package main
 
 /*
 #include <stdlib.h>
 */
 import "C"
+
 import (
 	"context"
-	"encoding/hex"
+	"crypto/rand"
 	"encoding/json"
-	"time"
+	"net"
+	"net/http"
 	"unsafe"
 
 	"palagos/pkg/client"
-	"palagos/pkg/identity"
 )
 
-var globalManager *client.Manager
+var stop context.CancelFunc
 
-//export Palagos_InitManager
-func Palagos_InitManager(socksAddr *C.char) *C.char {
-	sAddr := C.GoString(socksAddr)
-	mgr, err := client.NewManager(sAddr)
+// Palagos_Start opens the node described by configJSON (the fields of client.Config, e.g.
+// {"State": "/data/palagos.json", "Relay": "xxx.onion:9090", "Socks": "127.0.0.1:9050"}) and
+// returns {"url": ..., "token": ...} or {"error": ...}. Free the result with Palagos_Free.
+//
+//export Palagos_Start
+func Palagos_Start(configJSON *C.char) *C.char {
+	url, token, err := start(C.GoString(configJSON))
 	if err != nil {
-		return C.CString(err.Error())
+		return result(map[string]string{"error": err.Error()})
 	}
-	globalManager = mgr
-	return C.CString("OK")
+	return result(map[string]string{"url": url, "token": token})
 }
 
-//export Palagos_SetMode
-func Palagos_SetMode(mode *C.char, relayAddr *C.char) *C.char {
-	if globalManager == nil {
-		return C.CString("Error: Manager not initialized")
+func start(configJSON string) (url, token string, err error) {
+	var cfg client.Config
+	if err = json.Unmarshal([]byte(configJSON), &cfg); err != nil {
+		return
 	}
-	mStr := C.GoString(mode)
-	rAddr := C.GoString(relayAddr)
-	globalManager.SetConnectionMode(client.ConnectionMode(mStr), rAddr)
-	return C.CString("OK")
+	n, err := client.Open(cfg)
+	if err != nil {
+		return
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return
+	}
+	if stop != nil {
+		stop()
+	}
+	var ctx context.Context
+	ctx, stop = context.WithCancel(context.Background())
+	token = rand.Text()
+	srv := &http.Server{Handler: n.Handler(token)}
+	context.AfterFunc(ctx, func() { srv.Close() })
+	go srv.Serve(l)
+	go n.Run(ctx)
+	return "http://" + l.Addr().String(), token, nil
 }
 
-//export Palagos_GenerateIdentity
-func Palagos_GenerateIdentity() *C.char {
-	id, err := identity.GenerateIdentity()
-	if err != nil {
-		return C.CString(err.Error())
+// Palagos_Stop stops the node started by Palagos_Start.
+//
+//export Palagos_Stop
+func Palagos_Stop() {
+	if stop != nil {
+		stop()
+		stop = nil
 	}
-
-	pubHex := hex.EncodeToString(id.PublicKey)
-	privHex := hex.EncodeToString(id.PrivateKey)
-	fp := id.FormattedFingerprint()
-
-	res := map[string]string{
-		"public_key_hex":  pubHex,
-		"private_key_hex": privHex,
-		"fingerprint":     fp,
-	}
-	bytes, _ := json.Marshal(res)
-	return C.CString(string(bytes))
 }
 
-//export Palagos_SaveContact
-func Palagos_SaveContact(pubKeyHex *C.char, customAlias *C.char, onionAddr *C.char) *C.char {
-	if globalManager == nil {
-		return C.CString("Error: Manager not initialized")
-	}
-	pHex := C.GoString(pubKeyHex)
-	alias := C.GoString(customAlias)
-	oAddr := C.GoString(onionAddr)
+// Palagos_Free releases a string returned by the library.
+//
+//export Palagos_Free
+func Palagos_Free(s *C.char) { C.free(unsafe.Pointer(s)) }
 
-	pubBytes, err := hex.DecodeString(pHex)
-	if err != nil {
-		return C.CString("Error: Invalid public key hex")
-	}
-
-	c, err := globalManager.SaveContact(pubBytes, alias, oAddr)
-	if err != nil {
-		return C.CString(err.Error())
-	}
-
-	bytes, _ := json.Marshal(c)
-	return C.CString(string(bytes))
-}
-
-//export Palagos_PairCreate
-func Palagos_PairCreate(pin *C.char, alias *C.char) *C.char {
-	if globalManager == nil {
-		return C.CString("Error: Manager not initialized")
-	}
-	pPin := C.GoString(pin)
-	pAlias := C.GoString(alias)
-
-	activeId := globalManager.GetActiveIdentity()
-	payload, err := identity.CreatePairingPayload(activeId, pAlias, pPin)
-	if err != nil {
-		return C.CString(err.Error())
-	}
-
-	rawBytes := payload.Marshal()
-	payloadHex := hex.EncodeToString(rawBytes)
-
-	res := map[string]string{
-		"payload_hex": payloadHex,
-		"fingerprint": activeId.FormattedFingerprint(),
-	}
-	bytes, _ := json.Marshal(res)
-	return C.CString(string(bytes))
-}
-
-//export Palagos_PairOpen
-func Palagos_PairOpen(pin *C.char, payloadHex *C.char) *C.char {
-	if globalManager == nil {
-		return C.CString("Error: Manager not initialized")
-	}
-	pPin := C.GoString(pin)
-	pHex := C.GoString(payloadHex)
-
-	rawBytes, err := hex.DecodeString(pHex)
-	if err != nil {
-		return C.CString("Error: Invalid payload hex")
-	}
-
-	payload, err := identity.UnmarshalPairingPayload(rawBytes)
-	if err != nil {
-		return C.CString(err.Error())
-	}
-
-	activeId := globalManager.GetActiveIdentity()
-	peerId, sasCode, err := identity.OpenPairingPayload(payload, activeId, pPin)
-	if err != nil {
-		return C.CString(err.Error())
-	}
-
-	c, err := globalManager.SaveContact(peerId.PublicKey, peerId.Alias, "")
-	if err != nil {
-		return C.CString(err.Error())
-	}
-
-	res := map[string]interface{}{
-		"status":      "paired",
-		"sas_code":    sasCode,
-		"peer_alias":  peerId.Alias,
-		"fingerprint": peerId.FormattedFingerprint(),
-		"contact":     c,
-	}
-	bytes, _ := json.Marshal(res)
-	return C.CString(string(bytes))
-}
-
-//export Palagos_SendMessage
-func Palagos_SendMessage(peerFPHex *C.char, text *C.char) *C.char {
-	if globalManager == nil {
-		return C.CString("Error: Manager not initialized")
-	}
-	fpHex := C.GoString(peerFPHex)
-	msgText := C.GoString(text)
-
-	fpBytes, err := hex.DecodeString(fpHex)
-	if err != nil || len(fpBytes) != 32 {
-		return C.CString("Error: Invalid peer fingerprint hex")
-	}
-
-	var peerFP [32]byte
-	copy(peerFP[:], fpBytes)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	msg, err := globalManager.SendTextMessage(ctx, peerFP, msgText)
-	if err != nil {
-		return C.CString(err.Error())
-	}
-
-	bytes, _ := json.Marshal(msg)
-	return C.CString(string(bytes))
-}
-
-//export Palagos_FreeString
-func Palagos_FreeString(str *C.char) {
-	C.free(unsafe.Pointer(str))
+func result(v any) *C.char {
+	b, _ := json.Marshal(v)
+	return C.CString(string(b))
 }
 
 func main() {}

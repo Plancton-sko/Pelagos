@@ -1,34 +1,24 @@
-# Palagos Formal Threat Model & Adversary Matrix
+# Palagos Threat Model
 
-Security in Palagos is defined relative to explicit adversary models and capabilities.
-
----
-
-## 1. Adversary Matrix
-
-| Adversary Model | Capabilities | Mitigated By Palagos | Limitations / Non-Goals |
+| Adversary | Capabilities | Protected? | Limits |
 |---|---|---|---|
-| **Passive Network Eavesdropper** | Can record all encrypted network traffic over TCP/Internet/Wi-Fi | **YES**: ChaCha20-Poly1305 AEAD confidentiality protects message contents | Can observe packet timing, size, and TCP IP addresses unless Tor `.onion` is used |
-| **Active Network Attacker** | Can drop, inject, modify, or replay network packets | **YES**: Ed25519 signatures, AEAD AAD header binding, and 64-bit sliding replay window | Denial of Service (dropping all packets prevents communication) |
-| **Malicious Relay Server** | Fully controls relay server, can inspect, modify, or buffer relay packets | **YES**: Server does NOT hold message keys or identity keys. Cannot read plaintexts or modify headers | Server can drop packets or drop offline mailbox |
-| **Long-Term Traffic Recorder** | Records encrypted traffic today; attempts to decrypt years later after key compromise | **YES**: Double Ratchet forward secrecy ensures past messages cannot be decrypted even if current keys leak | Does not protect messages if identity keys and state were recorded *and* ephemeral keys compromised simultaneously |
-| **Stolen / Compromised Endpoint** | Physical theft or malware on device | **PARTIAL**: Zeroizing memory contracts key exposure; no cloud backups exist | Endpoint malware with root privileges can read unencrypted UI plaintext |
-| **Quantum Adversary** | Quantum computer running Shor's algorithm | **NO**: X25519 and Ed25519 are broken by Shor's algorithm | Post-quantum hybrid migration (ML-KEM) planned for future versions |
+| **Passive network observer** | Records all traffic | **Yes.** Content is encrypted. Over Tor, IP addresses and locations are hidden. | Without Tor (`-socks ""`), IP addresses are visible. Packet sizes and timing are always visible. |
+| **Active network attacker** | Drops, injects, modifies or replays packets | **Yes.** AEAD over header and body, signed handshakes, and message keys used only once. Forged or corrupted packets do not affect the session. | Can block communication (denial of service). |
+| **Malicious relay** | Full control of the relay | **Content: yes.** The relay holds no keys and cannot forge packets. It cannot drain another user's mailbox, because login requires a signature. | It sees which fingerprints exchange packets, when, and how large they are. It can drop, delay or reorder packets. |
+| **Key substitution when exchanging contact codes** | Replaces a contact code in transit | **Yes, if users compare safety numbers.** A forged half requires a ~2¹⁰⁰ second preimage. | Users who skip the comparison are not protected. |
+| **Later compromise of keys** | Steals the current state, then reads old traffic | **Forward secrecy.** Message keys are deleted after use; chain keys are one-way. | The message history is in the state file, so encrypt it. |
+| **Temporary state theft** | Reads the state once, then loses access | **Post-compromise security.** The next DH ratchet step adds fresh secrets. | Not if the attacker keeps access to the device. |
+| **Stolen device** | Has the state file | **Yes, with `PALAGOS_PASSPHRASE`** (Argon2id + XChaCha20-Poly1305). | Without a passphrase, the file is only protected by its 0600 permissions. Malware running as the user can read memory. |
+| **Local programs and web pages** | Call the HTTP API on 127.0.0.1 | **Yes.** Every API call needs a random token. The UI never shows the private key. | Anyone who has the token has full access. |
+| **Quantum computer** | Runs Shor's algorithm | **No.** | A hybrid ML-KEM handshake is future work. |
 
----
+## Assumptions
 
-## 2. Security Claims & Guarantees
+- Contact codes are exchanged over any channel, and their authenticity is checked by comparing safety numbers in person.
+- Tor protects network metadata only as well as Tor itself does.
+- One process at a time per state file. Two processes using the same profile would overwrite each other's ratchet state.
 
-1. **End-to-End Confidentiality**: Plaintext messages are encrypted at the sending peer and decrypted exclusively at the receiving peer. No intermediate server or relay can decrypt messages.
-2. **Entity Authentication**: Long-term identity keys (Ed25519) sign handshake parameters. In-person out-of-band verification (QR code / fingerprint) guarantees peer identity against MITM attacks.
-3. **Forward Secrecy**: Message keys are derived via one-way HKDF chains and immediately zeroized. Compromising state at time $t$ does not compromise messages sent at time $t - k$.
-4. **Post-Compromise Security**: If ephemeral state is compromised at time $t$, receiving a new DH ratchet step from the peer injects fresh entropy, healing the session.
-5. **Replay Resistance**: Replayed network packets fail the 64-bit sliding window check or sequence verification.
+## Metadata that remains visible
 
----
-
-## 3. Metadata Exposure Limits
-
-- **Content Privacy**: 100% encrypted via ChaCha20-Poly1305.
-- **Header Privacy**: Public fields (Version, Type, Epoch, Sequence, Fingerprints) are authenticated via AAD, but exposed in plaintext on the wire for server routing.
-- **Transport Privacy**: Standard TCP exposes IP endpoints. Using the **Tor `.onion` transport** hides IP addresses, location metadata, and routing topology.
+- **To the relay:** the sender and recipient fingerprints of every packet, its size, and when it was sent.
+- **On the wire:** the epoch, which is when the session's handshake started.

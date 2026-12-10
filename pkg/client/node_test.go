@@ -1,0 +1,228 @@
+package client
+
+import (
+	"bytes"
+	"path/filepath"
+	"testing"
+
+	"palagos/pkg/identity"
+	"palagos/pkg/protocol"
+)
+
+// These tests drive the engine without a network: deliver hands one node's outgoing packets
+// straight to the other's receive.
+
+func newNode(t *testing.T, path string) *Node {
+	t.Helper()
+	if path == "" {
+		path = filepath.Join(t.TempDir(), "state.json")
+	}
+	n, err := Open(Config{State: path, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func befriend(t *testing.T, a, b *Node) {
+	t.Helper()
+	if _, err := a.AddContact("b", b.Code()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.AddContact("a", a.Code()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// take returns the packets from waiting for to, and marks them as written, like a successful flush.
+func take(from, to *Node) [][]byte {
+	from.mu.Lock()
+	defer from.mu.Unlock()
+	c := from.st.Contacts[to.me]
+	queued, msgs, pkts := from.outgoing(to.me, c)
+	c.Queue = c.Queue[len(queued):]
+	for _, i := range msgs {
+		c.Messages[i].Sent = true
+	}
+	from.save()
+	return pkts
+}
+
+func deliver(from, to *Node) {
+	for _, p := range take(from, to) {
+		to.receive(p)
+	}
+}
+
+func texts(t *testing.T, n *Node, peer *Node) []string {
+	t.Helper()
+	msgs, err := n.Messages(peer.me)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, m := range msgs {
+		if !m.Out {
+			out = append(out, m.Text)
+		}
+	}
+	return out
+}
+
+func sessions(n, peer *Node) int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.st.Contacts[peer.me].Sessions)
+}
+
+func TestRetransmittedInitGetsTheSameResp(t *testing.T) {
+	a, b := newNode(t, ""), newNode(t, "")
+	befriend(t, a, b)
+	a.Send(b.me, "hi")
+	init := take(a, b)[0]
+	b.receive(init)
+	b.receive(init) // the relay delivers at least once
+	resps := take(b, a)
+	if len(resps) != 2 || !bytes.Equal(resps[0], resps[1]) || sessions(b, a) != 1 {
+		t.Fatalf("got %d responses and %d sessions, want 2 identical responses and 1 session", len(resps), sessions(b, a))
+	}
+	for _, p := range resps {
+		a.receive(p)
+	}
+	deliver(a, b)
+	if got := texts(t, b, a); len(got) != 1 || got[0] != "hi" {
+		t.Fatalf("b received %q", got)
+	}
+}
+
+func TestPacketsFromStrangersAreDropped(t *testing.T) {
+	a, b, eve := newNode(t, ""), newNode(t, ""), newNode(t, "")
+	befriend(t, a, b)
+	eve.AddContact("b", b.Code()) // b never added eve
+	eve.Send(b.me, "spam")
+	for _, p := range take(eve, b) {
+		b.receive(p)
+	}
+	if len(b.Contacts()) != 1 {
+		t.Fatal("a packet from a stranger created a contact")
+	}
+	if _, err := a.AddContact("me", a.Code()); err == nil {
+		t.Fatal("added own code as a contact")
+	}
+}
+
+// A crash after encrypting but before writing must not reuse message keys: the advanced ratchet is
+// saved before anything leaves, so the retry uses a new key.
+func TestCrashBeforeWriteDoesNotReuseKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.json")
+	a, b := newNode(t, path), newNode(t, "")
+	befriend(t, a, b)
+	a.Send(b.me, "first")
+	deliver(a, b) // Init
+	deliver(b, a) // Resp
+	a.mu.Lock()
+	_, _, lost := a.outgoing(b.me, a.st.Contacts[b.me]) // encrypted, then the process dies
+	a.mu.Unlock()
+
+	a = newNode(t, path)
+	retry := take(a, b)
+	if len(lost) != 1 || len(retry) != 1 {
+		t.Fatalf("got %d and %d packets", len(lost), len(retry))
+	}
+	l, _ := protocol.Parse(lost[0])
+	r, _ := protocol.Parse(retry[0])
+	if bytes.Equal(l.Body[:40], r.Body[:40]) {
+		t.Fatal("retry reused the ratchet position of the lost packet")
+	}
+	b.receive(retry[0])
+	b.receive(lost[0]) // even if the lost packet surfaces later, both decrypt
+	if got := texts(t, b, a); len(got) != 2 {
+		t.Fatalf("b received %q", got)
+	}
+}
+
+// A contact who lost their state (reinstall) starts over with a new handshake.
+func TestPeerReinstall(t *testing.T) {
+	a, b := newNode(t, ""), newNode(t, "")
+	befriend(t, a, b)
+	a.Send(b.me, "before")
+	deliver(a, b)
+	deliver(b, a)
+	deliver(a, b)
+
+	b2, err := Open(Config{State: filepath.Join(t.TempDir(), "b.json"), Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2.st.Seed, b2.id, b2.me = b.st.Seed, b.id, b.me // same identity, empty state
+	b2.AddContact("a", a.Code())
+	b2.Send(a.me, "after reinstall")
+	deliver(b2, a) // new Init
+	deliver(a, b2) // Resp
+	deliver(b2, a) // message
+	a.Send(b2.me, "welcome back")
+	deliver(a, b2)
+	if got := texts(t, a, b2); len(got) != 1 || got[0] != "after reinstall" {
+		t.Fatalf("a received %q", got)
+	}
+	if got := texts(t, b2, a); len(got) != 1 || got[0] != "welcome back" {
+		t.Fatalf("b received %q", got)
+	}
+}
+
+// Handshakes that cross (both send first) leave both sessions usable and converge on one.
+func TestCrossedHandshakes(t *testing.T) {
+	a, b := newNode(t, ""), newNode(t, "")
+	befriend(t, a, b)
+	a.Send(b.me, "from a")
+	b.Send(a.me, "from b")
+	initA, initB := take(a, b), take(b, a)
+	for _, p := range initA {
+		b.receive(p)
+	}
+	for _, p := range initB {
+		a.receive(p)
+	}
+	for range 3 {
+		deliver(a, b)
+		deliver(b, a)
+	}
+	if sessions(a, b) != 2 || sessions(b, a) != 2 {
+		t.Fatalf("sessions: %d and %d", sessions(a, b), sessions(b, a))
+	}
+	a.mu.Lock()
+	ea := a.st.Contacts[b.me].newest().Epoch
+	a.mu.Unlock()
+	b.mu.Lock()
+	eb := b.st.Contacts[a.me].newest().Epoch
+	b.mu.Unlock()
+	if ea != eb {
+		t.Fatal("the two sides send on different sessions")
+	}
+	if got := texts(t, b, a); len(got) != 1 || got[0] != "from a" {
+		t.Fatalf("b received %q", got)
+	}
+	if got := texts(t, a, b); len(got) != 1 || got[0] != "from b" {
+		t.Fatalf("a received %q", got)
+	}
+}
+
+func TestFindAndValidation(t *testing.T) {
+	a, b := newNode(t, ""), newNode(t, "")
+	befriend(t, a, b)
+	if fp, err := a.Find("B"); err != nil || fp != b.me {
+		t.Fatal("find by name is not case-insensitive")
+	}
+	if fp, err := a.Find(b.me.String()); err != nil || fp != b.me {
+		t.Fatal("find by fingerprint failed")
+	}
+	if err := a.Send(b.me, "   "); err == nil {
+		t.Fatal("empty message accepted")
+	}
+	if err := a.Send(identity.Fingerprint{}, "x"); err == nil {
+		t.Fatal("message to unknown contact accepted")
+	}
+	if _, err := a.AddContact(" ", b.Code()); err == nil {
+		t.Fatal("empty name accepted")
+	}
+}

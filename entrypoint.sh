@@ -1,28 +1,19 @@
-#!/bin/bash
+#!/bin/sh
+# Runs Tor with an onion service in front of the relay. The service key lives in the
+# /var/lib/tor volume, so the .onion address survives restarts and redeploys.
 set -e
+mkdir -p /var/lib/tor/palagos /var/lib/palagos
+chmod 700 /var/lib/tor /var/lib/tor/palagos
 
-echo "[+] Configuring Tor..."
-mkdir -p /var/lib/tor
-chmod 700 /var/lib/tor
-
-cat << EOF > /etc/tor/torrc
-SocksPort 127.0.0.1:9050
-ControlPort 127.0.0.1:9051
-CookieAuthentication 0
+cat > /etc/tor/torrc <<EOF
 DataDirectory /var/lib/tor
+HiddenServiceDir /var/lib/tor/palagos
+HiddenServicePort 9090 127.0.0.1:8080
+SocksPort 0
 EOF
+tor -f /etc/tor/torrc --quiet &
 
-echo "[+] Starting Tor background service..."
-tor -f /etc/tor/torrc &
+while [ ! -s /var/lib/tor/palagos/hostname ]; do sleep 1; done
+echo "Relay address: $(cat /var/lib/tor/palagos/hostname):9090"
 
-echo "[+] Waiting for Tor SOCKS5 and ControlPort..."
-for i in {1..30}; do
-    if nc -z 127.0.0.1 9050 && nc -z 127.0.0.1 9051; then
-        echo "[+] Tor daemon is running!"
-        break
-    fi
-    sleep 1
-done
-
-echo "[+] Launching Palagos Zero-Trust Relay Server..."
-exec /app/palagos-server -addr 0.0.0.0:8080 -transport onion -socks 127.0.0.1:9050 -tor-control 127.0.0.1:9051
+exec palagos-server -addr 0.0.0.0:8080 -data /var/lib/palagos/mailbox.json

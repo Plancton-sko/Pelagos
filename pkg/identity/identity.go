@@ -1,98 +1,77 @@
+// Package identity covers what users see of keys: fingerprints, contact codes and safety numbers.
 package identity
 
 import (
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
-
-	"palagos/pkg/crypto"
 )
 
-// Identity represents a Palagos device's cryptographic identity.
-//
-// Role in System:
-// 1. Long-term Authentication: Each physical device generates one long-term Ed25519 signing key.
-// 2. Peer Identity Verification: Users verify peer identities out-of-band (e.g. scanning QR codes in person).
-// 3. Handshake Signature: During key agreement, peers sign their ephemeral X25519 keys with their Ed25519 identity key
-//    to prevent Man-in-the-Middle (MITM) attacks.
-type Identity struct {
-	PrivateKey ed25519.PrivateKey
-	PublicKey  ed25519.PublicKey
+// Fingerprint is the SHA-256 of an Ed25519 identity public key. Packets are addressed by it.
+type Fingerprint [32]byte
+
+// Of returns the fingerprint of an identity public key.
+func Of(pub ed25519.PublicKey) Fingerprint { return sha256.Sum256(pub) }
+
+func (f Fingerprint) String() string { return hex.EncodeToString(f[:]) }
+
+// MarshalText and UnmarshalText encode fingerprints as hex, also as JSON map keys.
+func (f Fingerprint) MarshalText() ([]byte, error) { return []byte(f.String()), nil }
+
+func (f *Fingerprint) UnmarshalText(b []byte) (err error) {
+	*f, err = ParseFingerprint(string(b))
+	return err
 }
 
-// GenerateIdentity creates a new long-term cryptographic identity keypair.
-func GenerateIdentity() (*Identity, error) {
-	pub, priv, err := crypto.GenerateEd25519KeyPair()
-	if err != nil {
-		return nil, fmt.Errorf("identity: failed to generate keypair: %w", err)
+// ParseFingerprint decodes a hex fingerprint.
+func ParseFingerprint(s string) (f Fingerprint, err error) {
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != len(f) {
+		return f, fmt.Errorf("identity: invalid fingerprint %q", s)
 	}
-	return &Identity{
-		PrivateKey: priv,
-		PublicKey:  pub,
-	}, nil
+	return Fingerprint(b), nil
 }
 
-// Fingerprint returns the SHA-256 hash (32 bytes) of the public key.
-func (id *Identity) Fingerprint() [32]byte {
-	return sha256.Sum256(id.PublicKey)
-}
-
-// FormattedFingerprint returns a colon-separated hex string for human/visual verification.
-// Example: "A1:B2:C3:D4:..."
-func (id *Identity) FormattedFingerprint() string {
-	fp := id.Fingerprint()
-	hexStr := strings.ToUpper(hex.EncodeToString(fp[:]))
-	var parts []string
-	for i := 0; i < len(hexStr); i += 2 {
-		parts = append(parts, hexStr[i:i+2])
+// Code is the text a user hands to a contact: the hex public key, plus "@host:port" when the user
+// accepts direct peer-to-peer connections.
+func Code(pub ed25519.PublicKey, address string) string {
+	if address == "" {
+		return hex.EncodeToString(pub)
 	}
-	return strings.Join(parts, ":")
+	return hex.EncodeToString(pub) + "@" + address
 }
 
-// Sign signs data using the long-term private identity key.
-func (id *Identity) Sign(message []byte) ([]byte, error) {
-	return crypto.SignMessage(id.PrivateKey, message)
-}
-
-// PeerIdentity represents a remote peer's public identity after out-of-band or protocol exchange.
-type PeerIdentity struct {
-	PublicKey ed25519.PublicKey
-	Alias     string
-}
-
-// NewPeerIdentity creates a verified PeerIdentity from raw public key bytes.
-func NewPeerIdentity(pubBytes []byte, alias string) (*PeerIdentity, error) {
-	if len(pubBytes) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("identity: invalid peer public key size %d, expected %d", len(pubBytes), ed25519.PublicKeySize)
+// ParseCode splits a contact code into the public key and the optional address.
+func ParseCode(code string) (ed25519.PublicKey, string, error) {
+	key, address, _ := strings.Cut(strings.TrimSpace(code), "@")
+	pub, err := hex.DecodeString(key)
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		return nil, "", fmt.Errorf("identity: invalid contact code")
 	}
-	pubCopy := make(ed25519.PublicKey, ed25519.PublicKeySize)
-	copy(pubCopy, pubBytes)
-	return &PeerIdentity{
-		PublicKey: pubCopy,
-		Alias:     alias,
-	}, nil
+	return pub, address, nil
 }
 
-// Fingerprint computes the SHA-256 fingerprint for a PeerIdentity.
-func (p *PeerIdentity) Fingerprint() [32]byte {
-	return sha256.Sum256(p.PublicKey)
+// SafetyNumber is the 60-digit number two people compare, on screen or aloud, to rule out a
+// man-in-the-middle swapping keys when contact codes were exchanged. Each half comes from one key
+// only, so an attacker must find a ~100-bit second preimage for it; halves are sorted so both
+// sides display the same number.
+func SafetyNumber(a, b ed25519.PublicKey) string {
+	halves := []string{digits(a), digits(b)}
+	slices.Sort(halves)
+	return strings.Join(halves, " ")
 }
 
-// FormattedFingerprint returns a colon-separated hex string for human/visual verification.
-func (p *PeerIdentity) FormattedFingerprint() string {
-	fp := p.Fingerprint()
-	hexStr := strings.ToUpper(hex.EncodeToString(fp[:]))
-	var parts []string
-	for i := 0; i < len(hexStr); i += 2 {
-		parts = append(parts, hexStr[i:i+2])
+func digits(pub ed25519.PublicKey) string {
+	h := sha512.Sum512(append([]byte("palagos-v1-safety-number"), pub...))
+	groups := make([]string, 6)
+	for i := range groups {
+		v := binary.BigEndian.Uint64(append([]byte{0, 0, 0}, h[i*5:i*5+5]...))
+		groups[i] = fmt.Sprintf("%05d", v%100000)
 	}
-	return strings.Join(parts, ":")
+	return strings.Join(groups, " ")
 }
-
-// VerifySignature checks a signature against the peer's long-term public identity key.
-func (p *PeerIdentity) VerifySignature(message, signature []byte) bool {
-	return crypto.VerifySignature(p.PublicKey, message, signature)
-}
-

@@ -1,88 +1,71 @@
-# Palagos Binary Wire Protocol & State Machine Specification
+# Palagos Wire Protocol
 
-Palagos implements a compact binary protocol with zero JSON overhead to minimize packet size, parsing overhead, and vulnerability surface area.
+Version 2. Integers are big-endian. Each packet travels in one transport frame (see §4), so its length is implicit.
 
----
-
-## 1. Binary Packet Layout
-
-Every network frame consists of a fixed-size header (203 bytes) followed by variable length payload and signature:
+## 1. Packet
 
 ```text
- 0                   1                   2                   3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|       Protocol Version        | Message Type  |  Epoch (uint32|
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                       Sequence Number (uint64)                |
-|                                                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |
-+                     Sender Fingerprint (32 bytes)             +
-|                                                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |
-+                   Recipient Fingerprint (32 bytes)            +
-|                                                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |
-+                 Ephemeral Public Key (32 bytes)               +
-|                                                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |
-+                    XChaCha20 Nonce (24 bytes)                  +
-|                                                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                     Payload Length (uint32)                   |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |
-...                 Encrypted Payload (Variable)              ...
-|                                                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |
-+                  Ed25519 Signature (64 bytes)                 +
-|                                                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ offset  size  field
+      0     1  Version (2)
+      1     1  Type: 1 Init, 2 Resp, 3 Data
+      2     8  Epoch: session id (see §2)
+     10    32  Sender fingerprint    = SHA-256(sender's Ed25519 public key)
+     42    32  Recipient fingerprint = SHA-256(recipient's Ed25519 public key)
+     74     …  Body
 ```
 
----
+The first 74 bytes are the **prefix**. The relay reads only the recipient fingerprint, and checks that the sender fingerprint is the one that logged in.
 
-## 2. Message Types
+| Type | Body |
+|---|---|
+| Init | `a` (32, X25519) ‖ Ed25519 signature over `prefix ‖ a` |
+| Resp | `b` (32, X25519) ‖ Ed25519 signature over `prefix ‖ b ‖ a` |
+| Data | `DHs` (32) ‖ `PN` (4) ‖ `N` (4) ‖ ChaCha20-Poly1305 ciphertext, AD = `prefix ‖ DHs ‖ PN ‖ N` |
 
-| Value | Name | Description |
-|---|---|---|
-| `0x01` | `MessageTypeHandshakeInit` | Alice sends ephemeral X25519 key signed by Ed25519 identity |
-| `0x02` | `MessageTypeHandshakeResp` | Bob replies with ephemeral X25519 key signed by Ed25519 identity |
-| `0x03` | `MessageTypeData` | Encrypted Double Ratchet payload |
-| `0x04` | `MessageTypeAck` | Delivery confirmation acknowledgment |
-| `0x05` | `MessageTypeHeartbeat` | Transport keep-alive frame |
+Data packets carry no signature: the AEAD under a key only the two peers hold already authenticates them, and the absence of signatures keeps conversations deniable.
 
----
-
-## 3. Associated Authenticated Data (AAD) Protection
-
-The AEAD decryption step verifies that header fields have not been modified in transit by passing the following canonical byte slice into Poly1305 evaluation:
+## 2. Handshake
 
 ```text
-AAD = Version (2) || Type (1) || Epoch (4) || Sequence (8) || SenderFP (32) || RecipientFP (32) || EphemeralPubKey (32)
+Alice                                                   Bob
+  Init(epoch E, a, sig_A)  ───────────────────────────▶   verify sig_A, Ratchet(b, a, responder)
+                           ◀───────────────────────────  Resp(epoch E, b, sig_B over … ‖ a)
+  verify sig_B, Ratchet(a, b, initiator)
 ```
 
-If an attacker modifies `Sequence` from 5 to 4 or changes `SenderFP`, `DecryptAEAD` fails MAC tag verification and drops the packet.
+- **Epoch** = Unix time in nanoseconds when the Init was created, with the lowest bit replaced by `1` if the initiator's fingerprint is greater than the responder's. Two handshakes started at the same instant in opposite directions therefore never share an epoch.
+- The signatures cover both fingerprints and the epoch, so a handshake cannot be replayed to another peer or reused for another session. The Resp signature also covers `a`, binding it to that Init.
+- Either side can send as soon as it holds the session (see `docs/math.md` §5).
+- A contact keeps up to 4 sessions. Data packets name theirs by epoch; messages are sent on the session with the highest epoch. If both sides start a handshake at the same time, both sessions get established and both sides converge on the newer one, without losing any message.
+- A retransmitted Init (same epoch) is answered with the stored Resp until the first Data packet of that session arrives. An Init older than every kept session is ignored.
+- An Init left unanswered for 6 hours is replaced by a new one, for example when the relay expired it.
 
----
+## 3. Message keys
 
-## 4. Replay Protection Window State Machine
+See `docs/math.md`: §5 covers the Double Ratchet KDFs and §6 the handling of skipped, reordered and replayed messages.
 
-Palagos maintains a 64-bit sliding window bitmap to track received message sequence numbers:
+## 4. Transport
+
+Each frame is a 4-byte length followed by the payload, at most 64 KiB. Over a relay connection, two special frames exist:
+
+| Frame | Meaning |
+|---|---|
+| empty | keep-alive, sent every 2 minutes; a connection silent for 4.5 minutes is dropped |
+| 1 byte | acknowledges the oldest packet the relay delivered on this connection |
+
+## 5. Relay
+
+1. The relay sends a 32-byte random challenge.
+2. The client answers with `public key (32) ‖ Ed25519 signature over "palagos-v1-relay-login" ‖ challenge`.
+3. The relay then delivers, in order, every packet queued for that fingerprint, followed by new ones as they arrive. It deletes a packet only once the client acknowledges it, after the client has processed and saved it. Delivery is therefore at-least-once; duplicates fail decryption harmlessly.
+
+Limits: 1000 packets per recipient (the oldest are dropped first), 256 MiB in total, 72 hours per packet. With `-data`, queued packets survive relay restarts.
+
+## 6. Client state file
+
+The state file is JSON holding the identity seed, the contacts, their sessions and the message history. When `PALAGOS_PASSPHRASE` is set, the file is:
 
 ```text
-       Window Boundary: [maxSeq - 63, maxSeq]
-[... maxSeq - 64] | [maxSeq - 63 ......... maxSeq] | [maxSeq + 1 ...]
-   REJECT (Expired)           BITMAP TRACKING           ACCEPT (Shift Window)
+"PALAGOS1" ‖ salt (16) ‖ nonce (24) ‖ XChaCha20-Poly1305(key, nonce, JSON)
+key = Argon2id(passphrase, salt, t=3, m=64 MiB, p=4)
 ```
-
-1. **`seq > maxSeq`**: Shift bitmap left by `(seq - maxSeq)`, set bit 0, update `maxSeq = seq`.
-2. **`seq <= maxSeq`**:
-   - If `(maxSeq - seq) >= 64`: Reject (Packet outside window boundary).
-   - If bit `(maxSeq - seq)` is 1: Reject (Duplicate / Replayed packet).
-   - If bit `(maxSeq - seq)` is 0: Accept (Out-of-order packet), set bit to 1.

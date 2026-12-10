@@ -11,7 +11,8 @@ This document provides a comprehensive mathematical specification of the cryptog
 3. [Key Derivation Algebra (HKDF-SHA256)](#3-key-derivation-algebra-hkdf-sha256)
 4. [Authenticated Encryption with Associated Data (ChaCha20-Poly1305 AEAD)](#4-authenticated-encryption-with-associated-data-chacha20-poly1305-aead)
 5. [Key Evolution Mathematics (Double Ratchet Engine)](#5-key-evolution-mathematics-double-ratchet-engine)
-6. [Replay Protection Sliding Window Bitwise Algebra](#6-replay-protection-sliding-window-bitwise-algebra)
+6. [Replay & Reordering: Skipped Message Keys](#6-replay--reordering-skipped-message-keys)
+7. [Safety Numbers](#7-safety-numbers)
 
 ---
 
@@ -109,42 +110,33 @@ $$S \cdot G = ((r + k \cdot a) \pmod \ell) \cdot G = (r \cdot G) + k \cdot (a \c
 
 ---
 
-## 3. Key Derivation Algebra (HKDF-SHA256)
+## 3. Key Derivation Algebra (HKDF-SHA256 and HMAC-SHA256)
 
-Palagos utilizes HKDF (RFC 5869) built on HMAC-SHA256 for key derivation and domain separation.
+Palagos uses HKDF (RFC 5869) built on HMAC-SHA256 wherever a Diffie-Hellman output becomes key material.
 
 ### Stage 1: Extract
-
-Extracts a uniform pseudorandom key ($\text{PRK}$) from Input Keying Material ($\text{IKM}$) using optional $\text{Salt}$:
 
 $$\text{PRK} = \text{HMAC-SHA256}(\text{Salt}, \text{IKM})$$
 
 ### Stage 2: Expand
 
-Expands $\text{PRK}$ into output keying material ($\text{OKM}$) of length $L$:
-
-$$\text{OKM} = T(1) \parallel T(2) \parallel \dots \parallel T(N)$$
-
-where:
-
-$$T(0) = \text{empty}$$
-$$T(1) = \text{HMAC-SHA256}(\text{PRK}, \text{info} \parallel 0\text{x}01)$$
-$$T(2) = \text{HMAC-SHA256}(\text{PRK}, T(1) \parallel \text{info} \parallel 0\text{x}02)$$
+$$\text{OKM} = T(1) \parallel T(2) \parallel \dots \parallel T(N), \quad T(i) = \text{HMAC-SHA256}(\text{PRK}, T(i-1) \parallel \text{info} \parallel i)$$
 
 ### Domain Separation Strings
 
-To guarantee cryptographic context isolation, distinct `info` strings are assigned across protocol components:
+| String | Where |
+|---|---|
+| `palagos-v1-ratchet` | `info` of the root-key KDF (every DH ratchet step, including the first) |
+| `palagos-v1-safety-number` | prefix of the hash behind safety numbers |
+| `palagos-v1-relay-login` | prefix of the challenge a client signs to log in to a relay |
 
-- `palagos-v1-root-ratchet`: Root key step.
-- `palagos-v1-chain-step`: Symmetric message chain advancement.
-- `palagos-v1-message-key`: Per-packet AEAD encryption key derivation.
-- `palagos-v1-handshake-master`: Session initialization master secret.
+The chain-key KDF needs no string: it is HMAC keyed by the chain key over a single constant byte, as in the Signal specification.
 
 ---
 
 ## 4. Authenticated Encryption with Associated Data (ChaCha20-Poly1305 AEAD)
 
-Payload confidentiality and integrity are enforced via ChaCha20-Poly1305 (RFC 8439) with 192-bit nonces (XChaCha20).
+Payloads are sealed with ChaCha20-Poly1305 (RFC 8439).
 
 ### ChaCha20 Matrix Operations
 
@@ -159,71 +151,78 @@ b & n_0 & n_1 & n_2
 
 where $c_i$ are constants, $k_i$ key words, $b$ block counter, and $n_i$ nonce words. State transitions run 20 rounds of quarter-round additions, rotations, and XOR operations.
 
-### Poly1305 Polynomial Evaluation over Prime Field $\mathbb{F}_{2^{130}-5}$
-
-Poly1305 evaluates a message polynomial modulo $p_{\text{poly}} = 2^{130} - 5$ using a 256-bit one-time key $(r, s)$:
+### Poly1305 Polynomial Evaluation over $\mathbb{F}_{2^{130}-5}$
 
 $$a = \left( \sum_{i=1}^{k} m_i r^{k-i+1} \right) + s \pmod{2^{130} - 5}$$
 
-### Associated Authenticated Data (AAD) Security Guarantee
+### Nonce
 
-Header metadata (Version, Message Type, Epoch, Sequence, Sender/Recipient Fingerprints, Ephemeral PubKey) is concatenated to form canonical byte string $\text{AAD}$. Poly1305 calculates the tag over:
+Every message key $MK_i$ encrypts exactly one message, so the pair $(MK_i, \text{nonce})$ never repeats even with a constant all-zero nonce. No nonce travels on the wire.
 
-$$\text{Tag} = \text{Poly1305}_{r,s}\left( \text{AAD} \parallel \text{pad1} \parallel \text{Ciphertext} \parallel \text{pad2} \parallel \text{len}(\text{AAD}) \parallel \text{len}(\text{Ciphertext}) \right)$$
+### Associated Data
 
-Any modification to header fields in transit alters the evaluated polynomial $a$, causing decryption to abort prior to revealing plaintext.
+$$\text{AD} = \text{Prefix} \parallel \text{RatchetHeader} = (\text{Version} \parallel \text{Type} \parallel \text{Epoch} \parallel \text{SenderFP} \parallel \text{RecipientFP}) \parallel (DH_s \parallel PN \parallel N)$$
+
+$$\text{Tag} = \text{Poly1305}_{r,s}\left( \text{AD} \parallel \text{pad} \parallel C \parallel \text{pad} \parallel |\text{AD}| \parallel |C| \right)$$
+
+Changing any clear-text field changes the tag, so decryption fails before any plaintext is released.
 
 ---
 
 ## 5. Key Evolution Mathematics (Double Ratchet Engine)
 
-Palagos provides **Forward Secrecy (FS)** and **Post-Compromise Security (PCS)** via a stateful Double Ratchet engine.
+Palagos follows the Signal Double Ratchet specification, giving **Forward Secrecy (FS)** and **Post-Compromise Security (PCS)**.
 
-### Symmetric Ratchet Step
+### KDFs
 
-For message sequence index $i$, the symmetric chain key $CK_i$ advances via HKDF-Expand:
+$$(RK', CK) = \text{HKDF}(\text{salt} = RK,\ \text{ikm} = \text{DH output},\ \text{info} = \text{"palagos-v1-ratchet"},\ L = 64)$$
 
-$$CK_{i+1} = \text{HKDF-Expand}(CK_i, \text{"palagos-v1-chain-step"})$$
-$$MK_i = \text{HKDF-Expand}(CK_i, \text{"palagos-v1-message-key"})$$
+$$CK_{i+1} = \text{HMAC-SHA256}(CK_i, \texttt{0x02}), \qquad MK_i = \text{HMAC-SHA256}(CK_i, \texttt{0x01})$$
 
-As soon as $MK_i$ encrypts or decrypts packet $i$, $MK_i$ is zeroized in memory.
+### Initialization from the Handshake
 
-### Diffie-Hellman (DH) Ratchet Step
+Let $a$ and $b$ be the initiator's and responder's signed handshake keys. Both compute
 
-When receiving a new ephemeral public key $DH_{\text{recv}}$:
+$$(RK_0, CK_0) = \text{HKDF}(\text{salt} = \varnothing,\ \text{ikm} = \text{X25519}(a, B) = \text{X25519}(b, A))$$
 
-1. **Step 1**: $DH_{\text{out}} = \text{X25519}(DH_{\text{local\_priv}}, DH_{\text{recv}})$
-2. **Step 2**: $RK_{j+1}, CK_{r} = \text{HKDF-Extract-and-Expand}(RK_j, DH_{\text{out}}, \text{"palagos-v1-root-ratchet"})$
-3. **Step 3**: Generate new local ephemeral keypair $DH_{\text{new\_priv}}, DH_{\text{new\_pub}}$
-4. **Step 4**: $DH_{\text{out2}} = \text{X25519}(DH_{\text{new\_priv}}, DH_{\text{recv}})$
-5. **Step 5**: $RK_{j+2}, CK_{s} = \text{HKDF-Extract-and-Expand}(RK_{j+1}, DH_{\text{out2}}, \text{"palagos-v1-root-ratchet"})$
+The responder sends on $CK_0$ with $DH_s = b$. The initiator receives on $CK_0$ and immediately performs a sending step with a fresh key $a_1$:
 
-### Comparison with Historical Ciphers
+$$(RK_1, CK_s) = \text{KDF}_{RK}(RK_0,\ \text{X25519}(a_1, B))$$
 
-Unlike historical polyalphabetic substitution ciphers (e.g. Enigma) whose state machine operations were reversible if rotor configurations were compromised, the SHA-256 underlying HKDF is one-way (Preimage Resistant):
+So either side may send first.
 
-$$\text{Given } CK_{i+1}, \text{ computing } CK_i \text{ requires reversing SHA-256}, \text{ taking } \sim 2^{256} \text{ ops.}$$
+### Diffie-Hellman Ratchet Step
+
+When a message carries a new peer key $DH_r'$:
+
+1. $(RK_{j+1}, CK_r) = \text{KDF}_{RK}(RK_j,\ \text{X25519}(DH_s, DH_r'))$
+2. Generate a new key pair $DH_s'$
+3. $(RK_{j+2}, CK_s) = \text{KDF}_{RK}(RK_{j+1},\ \text{X25519}(DH_s', DH_r'))$
+
+### One-Wayness
+
+$$\text{Given } CK_{i+1}, \text{ computing } CK_i \text{ requires inverting HMAC-SHA256, taking } \sim 2^{256} \text{ operations.}$$
 
 ---
 
-## 6. Replay Protection Sliding Window Bitwise Algebra
+## 6. Replay & Reordering: Skipped Message Keys
 
-To prevent network packet replay attacks, Palagos tracks sequence numbers using a 64-bit sliding window bitmap over sequence ring $\mathbb{Z}_{2^{64}}$.
+Each message carries $(DH_s, PN, N)$: the sender's ratchet key, the length of its previous sending chain, and the message's index in the current chain. For an incoming $(DH, PN, N)$:
 
-### Window State Definitions
+1. If $MK$ for $(DH, N)$ is stored as skipped, use it and delete it.
+2. If $DH \neq DH_r$: derive and store the keys of indices $N_r, \dots, PN-1$ of the old chain, then perform the DH ratchet step.
+3. Derive and store the keys of indices $N_r, \dots, N-1$ of the current chain.
+4. If now $N_r \neq N$, the message is a **duplicate or expired**: reject.
+5. Decrypt with $MK_N$.
 
-Let $\text{maxSeq}$ be the highest sequence number verified and accepted so far, and $\text{bitmap} \in \{0,1\}^{64}$ represent receipt history of the window $[\text{maxSeq} - 63, \text{maxSeq}]$.
+A single message may force at most $\text{MaxSkip} = 1000$ derivations. Every step works on a copy of the state, committed only if the AEAD tag verifies: a forged or corrupted packet can neither desynchronize the session nor make it store keys. A replayed packet fails step 1 (key deleted) or step 4 (index already passed), so no separate replay window is needed.
 
-### Transition Rules for Incoming Sequence $s$:
+---
 
-1. **Case 1: $s > \text{maxSeq}$ (Newer packet)**
-   $$\Delta = s - \text{maxSeq}$$
-   $$\text{If } \Delta < 64: \quad \text{bitmap} = (\text{bitmap} \ll \Delta) \mid 1$$
-   $$\text{If } \Delta \ge 64: \quad \text{bitmap} = 1$$
-   $$\text{maxSeq} = s$$
+## 7. Safety Numbers
 
-2. **Case 2: $s \le \text{maxSeq}$ (Out-of-order or duplicate packet)**
-   $$\text{offset} = \text{maxSeq} - s$$
-   $$\text{If } \text{offset} \ge 64: \quad \text{Reject packet (Expired / Outside window)}$$
-   $$\text{If } (\text{bitmap} \gg \text{offset}) \ \& \ 1 == 1: \quad \text{Reject packet (Duplicate)}$$
-   $$\text{If } (\text{bitmap} \gg \text{offset}) \ \& \ 1 == 0: \quad \text{Accept packet}, \quad \text{bitmap} = \text{bitmap} \mid (1 \ll \text{offset})$$
+For identity public keys $K_A, K_B$, let $h(K) = \text{SHA-512}(\text{"palagos-v1-safety-number"} \parallel K)$ and $d(K)$ be six 5-digit groups, group $g$ being the 40-bit integer $h(K)[5g : 5g+5] \bmod 10^5$. The safety number is
+
+$$\text{SN} = \text{sort}\big(d(K_A),\ d(K_B)\big)$$
+
+Each half carries $6 \log_2 10^5 \approx 99.7$ bits that depend on one key only. A man-in-the-middle who substituted $K_B$ with his own $K_M$ must find $d(K_M) = d(K_B)$, a second preimage costing $\sim 2^{99.7}$ key generations. Had both keys been hashed together into one short code, he could instead search for a collision between two functions of keys he controls on both sides, which costs only $\sim 2^{n/2}$.

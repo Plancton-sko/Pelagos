@@ -1,91 +1,73 @@
+// Package transport carries packets as length-prefixed frames over TCP, optionally through Tor.
 package transport
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
+	"sync"
+
+	"golang.org/x/net/proxy"
 )
 
-// Transport defines the transport-agnostic networking interface for Palagos.
-//
-// Transport Independence Principle:
-// Palagos cryptographic protocol operates entirely independently of the transport layer.
-// Messages encrypted by the session layer can travel over Tor .onion sockets or Bluetooth RFCOMM
-// without altering key evolution, AEAD authentication, or replay protection.
-type Transport interface {
-	// Listen starts accepting incoming encrypted Palagos connections.
-	Listen(ctx context.Context, address string) error
-	// Dial connects to a remote peer address.
-	Dial(ctx context.Context, address string) (Conn, error)
-	// Accept waits for and returns the next incoming peer connection.
-	Accept(ctx context.Context) (Conn, error)
-	// Close shuts down the transport listener.
-	Close() error
-	// Addr returns the local listening address.
-	Addr() string
+// MaxFrame is the largest frame accepted, which bounds the memory a peer can make us allocate.
+const MaxFrame = 64 << 10
+
+// Conn is a framed connection. Send is safe for concurrent use; Recv must be called from one
+// goroutine.
+type Conn struct {
+	net.Conn
+	r  *bufio.Reader
+	mu sync.Mutex
 }
 
-// Conn represents an abstract framed binary connection.
-type Conn interface {
-	SendPacket(packet []byte) error
-	ReceivePacket() ([]byte, error)
-	RemoteAddr() string
-	Close() error
-}
+// NewConn frames an established connection.
+func NewConn(c net.Conn) *Conn { return &Conn{Conn: c, r: bufio.NewReader(c)} }
 
-// FramedConn wraps an underlying net.Conn with a 4-byte length-prefix framing protocol.
-type FramedConn struct {
-	conn net.Conn
-}
-
-// NewFramedConn creates a length-prefixed stream wrapper over net.Conn.
-func NewFramedConn(c net.Conn) *FramedConn {
-	return &FramedConn{conn: c}
-}
-
-// SendPacket writes a 4-byte big-endian uint32 payload length followed by the packet payload.
-func (fc *FramedConn) SendPacket(packet []byte) error {
-	if len(packet) > 10*1024*1024 {
-		return fmt.Errorf("transport: packet size %d exceeds 10MB limit", len(packet))
+// Send writes one frame: a 4-byte big-endian length, then the payload.
+func (c *Conn) Send(p []byte) error {
+	if len(p) > MaxFrame {
+		return fmt.Errorf("transport: frame of %d bytes exceeds limit", len(p))
 	}
-	lenBuf := make([]byte, 4)
-	binary.BigEndian.PutUint32(lenBuf, uint32(len(packet)))
-
-	if _, err := fc.conn.Write(lenBuf); err != nil {
-		return fmt.Errorf("transport: failed to write frame length: %w", err)
-	}
-	if _, err := fc.conn.Write(packet); err != nil {
-		return fmt.Errorf("transport: failed to write frame payload: %w", err)
-	}
-	return nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, err := c.Write(append(binary.BigEndian.AppendUint32(nil, uint32(len(p))), p...))
+	return err
 }
 
-// ReceivePacket reads the 4-byte length header and reads the exact frame payload into memory.
-func (fc *FramedConn) ReceivePacket() ([]byte, error) {
-	lenBuf := make([]byte, 4)
-	if _, err := io.ReadFull(fc.conn, lenBuf); err != nil {
-		return nil, fmt.Errorf("transport: failed to read frame length: %w", err)
+// Recv reads one frame.
+func (c *Conn) Recv() ([]byte, error) {
+	var n [4]byte
+	if _, err := io.ReadFull(c.r, n[:]); err != nil {
+		return nil, err
 	}
-	payloadLen := binary.BigEndian.Uint32(lenBuf)
-	if payloadLen > 10*1024*1024 {
-		return nil, fmt.Errorf("transport: incoming packet frame size %d exceeds 10MB limit", payloadLen)
+	size := binary.BigEndian.Uint32(n[:])
+	if size > MaxFrame {
+		return nil, fmt.Errorf("transport: frame of %d bytes exceeds limit", size)
 	}
-
-	buf := make([]byte, payloadLen)
-	if _, err := io.ReadFull(fc.conn, buf); err != nil {
-		return nil, fmt.Errorf("transport: failed to read frame payload: %w", err)
-	}
-	return buf, nil
+	p := make([]byte, size)
+	_, err := io.ReadFull(c.r, p)
+	return p, err
 }
 
-// RemoteAddr returns the remote network endpoint address string.
-func (fc *FramedConn) RemoteAddr() string {
-	return fc.conn.RemoteAddr().String()
-}
-
-// Close closes the underlying network connection.
-func (fc *FramedConn) Close() error {
-	return fc.conn.Close()
+// Dial connects to addr ("host:port"). With a SOCKS5 address, typically Tor's 127.0.0.1:9050,
+// every connection goes through it, which is required for .onion hosts and hides our IP address.
+// With socks == "" it dials directly: for tests and trusted local networks only.
+func Dial(ctx context.Context, addr, socks string) (*Conn, error) {
+	var d proxy.ContextDialer = &net.Dialer{}
+	if socks != "" {
+		p, err := proxy.SOCKS5("tcp", socks, nil, proxy.Direct)
+		if err != nil {
+			return nil, err
+		}
+		d = p.(proxy.ContextDialer)
+	}
+	c, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("transport: dial %s: %w", addr, err)
+	}
+	return NewConn(c), nil
 }

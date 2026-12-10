@@ -1,77 +1,44 @@
-# Palagos Architecture & Layer Separation Specification
-
-Palagos is designed around strict separation of cryptographic identity, session state evolution, packet formatting, and physical transport.
-
----
-
-## 1. System Layering Overview
+# Palagos Architecture
 
 ```text
-+-----------------------------------------------------------------------+
-|                       Application / User Interface                     |
-+-----------------------------------------------------------------------+
-                                   |
-                                   v
-+-----------------------------------------------------------------------+
-|                           Identity Layer                              |
-|   - Long-Term Ed25519 Device Keys                                     |
-|   - SHA-256 Fingerprints & Out-of-Band QR Code Verification           |
-+-----------------------------------------------------------------------+
-                                   |
-                                   v
-+-----------------------------------------------------------------------+
-|                          Protocol Session                              |
-|   - Double Ratchet Engine (Symmetric + Ephemeral DH)                  |
-|   - Replay Protection Window (64-bit Sliding Bitmap)                  |
-|   - Protocol Version Verification & State Machine                     |
-+-----------------------------------------------------------------------+
-                                   |
-                                   v
-+-----------------------------------------------------------------------+
-|                         Cryptographic Engine                          |
-|   - X25519 ECDH Scalar Multiplication                                 |
-|   - HKDF-SHA256 (Extract & Expand with Domain Separation)             |
-|   - ChaCha20-Poly1305 AEAD Encryption with Header AAD                 |
-+-----------------------------------------------------------------------+
-                                   |
-                                   v
-+-----------------------------------------------------------------------+
-|                         Binary Wire Protocol                          |
-|   - Version, Type, Epoch, Sequence, Fingerprints, EphemeralPub,       |
-|     Nonce, Length, Payload, Ed25519 Header Signature                  |
-+-----------------------------------------------------------------------+
-                                   |
-                                   v
-+-----------------------------------------------------------------------+
-|                      Transport Abstraction Layer                      |
-|                                                                       |
-|   +-----------------------+   +-----------------------+               |
-|   | Tor .onion Sockets    |   | Bluetooth RFCOMM      |               |
-|   | (SOCKS5 Proxy / Tor)  |   | (Local Direct P2P)    |               |
-|   +-----------------------+   +-----------------------+               |
-+-----------------------------------------------------------------------+
+ palagos CLI      web UI (browser)      native app (Flutter / Swift / Kotlin / C++)
+     │                  │                         │ libpalagos (pkg/bridge, c-shared)
+     │                  └──── HTTP API + token ───┤
+     ▼                                            ▼
+┌─────────────────────────── pkg/client: Node ───────────────────────────┐
+│ state file (identity, contacts, sessions, history; optionally encrypted)│
+│ send queue · handshakes · receive · relay or direct networking          │
+└──────────┬──────────────────────┬───────────────────────────┬──────────┘
+           ▼                      ▼                           ▼
+   pkg/protocol            pkg/identity                 pkg/transport
+   packets, handshake,     fingerprints, contact        framing, Tor SOCKS5 dialing,
+   sessions                codes, safety numbers        onion services (control port)
+           │
+           ▼
+   pkg/crypto: Double Ratchet (X25519, HKDF, HMAC, ChaCha20-Poly1305)
+
+   pkg/relay + cmd/palagos-server: zero-trust store-and-forward relay
 ```
 
----
+## Packages
 
-## 2. Layer Responsibilities & Guarantees
+| Package | Responsibility |
+|---|---|
+| `pkg/crypto` | The Double Ratchet. Plain data, persisted as JSON. Decryption is transactional: state changes only when a message authenticates. |
+| `pkg/identity` | What users see of keys: the fingerprint, the contact code (`<hex public key>[@address]`) and the safety number. |
+| `pkg/protocol` | The wire format, the signed handshake (`Initiate` → `Accept` → `Complete`) and per-session `Seal`/`Open`. |
+| `pkg/transport` | Length-prefixed frames over TCP; `Dial` goes through Tor's SOCKS5 proxy; `AddOnion` publishes an onion service through Tor's control port. |
+| `pkg/relay` | The relay server, plus the client side of its login. |
+| `pkg/client` | `Node`, the engine; `Handler`, the HTTP API and the embedded web UI. |
+| `pkg/bridge` | C exports (`Palagos_Start`, `Palagos_Stop`, `Palagos_Free`) that run a `Node` and its HTTP API inside a native app. |
 
-### A. Identity Layer (`pkg/identity`)
-- **Responsibility**: Manages device-level cryptographic identity using long-term Ed25519 keypairs.
-- **Out-of-Band Trust**: Users exchange identity fingerprints in person (e.g. scanning QR codes or visual hexadecimal comparison).
-- **Separation**: Identity keys are **never** used directly for symmetric payload encryption or X25519 key exchange without explicit digital signature binding.
+## How a message travels
 
-### B. Session & State Evolution (`pkg/protocol/session.go`, `pkg/crypto/ratchet.go`)
-- **Responsibility**: Manages state transitions, session setup handshakes, Double Ratchet step logic, and sequence counter monotonicity.
-- **Replay Protection**: Houses a 64-bit sliding window bitmap (`ReplayWindow`) to reject duplicate or old network packets before decryption.
+1. `Node.Send` appends the message to the history, unsent, and saves the state.
+2. One sender goroutine (`flush`) handles every contact. If no session exists, it creates an Init and queues it. Once a session exists, it encrypts the unsent messages and writes them, then marks them sent. It retries every 30 seconds and whenever a connection comes up.
+3. **Relay mode** writes to the single connection to the relay. **Direct mode** dials the contact's address, an onion service.
+4. The recipient's `receive` parses the packet, drops it if the sender is not a contact, handles Init/Resp/Data, saves the state and only then acknowledges the packet to the relay.
 
-### C. Cryptographic Engine (`pkg/crypto`)
-- **Responsibility**: Pure, constant-time cryptographic primitives.
-- **Primitives**:
-  - `ecdh.go`: X25519 Curve25519 scalar multiplication.
-  - `hkdf.go`: HKDF-SHA256 derivation with strict context domain separation strings (`palagos-v1-root-ratchet`, `palagos-v1-chain-step`, `palagos-v1-message-key`).
-  - `aead.go`: ChaCha20-Poly1305 AEAD authenticated encryption.
+## One interface for all front ends
 
-### D. Transport Layer (`pkg/transport`)
-- **Responsibility**: Delivers binary Palagos frames over physical or virtual network channels.
-- **Transport Independence**: The cryptographic layer treats the transport as an untrusted byte pipe. Replacing Tor `.onion` SOCKS5 with Bluetooth RFCOMM requires zero changes to key derivation or packet format.
+The CLI calls `Node` directly. The web UI and native apps use the same HTTP API (`Node.Handler`), protected by a random bearer token. `palagos serve` prints the token; `Palagos_Start` returns it.

@@ -1,245 +1,173 @@
+// Package crypto implements the Double Ratchet (Signal specification, revision 4) over
+// X25519, HKDF-SHA256, HMAC-SHA256 and ChaCha20-Poly1305. See docs/math.md.
 package crypto
 
 import (
-	"crypto/ecdh"
+	"bytes"
+	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
 	"fmt"
-	"sync"
+	"maps"
+	"slices"
+
+	"golang.org/x/crypto/chacha20poly1305"
+	"golang.org/x/crypto/curve25519"
 )
 
-// Ratchet State represents a peer's cryptographic Double Ratchet state.
-//
-// Double Ratchet Architecture:
-// Palagos uses a Double Ratchet algorithm combining:
-// 1. KDF Chain (Symmetric Ratchet): Stepwise derivation of message keys from chain keys.
-// 2. DH Ratchet (Asymmetric Ratchet): Ephemeral X25519 key exchanges whenever new public keys are received.
-//
-// Security Properties:
-// - Forward Secrecy: Compromise of current keys cannot decrypt past messages, because chain keys advance
-//   via one-way HKDF functions and old keys are zeroized.
-// - Post-Compromise Security (Break-in Recovery): If an adversary steals temporary state, receiving a fresh
-//   DH ratchet step resets the Root Key with uncompromised entropy, healing the protocol state.
+const (
+	// HeaderSize is the ratchet header carried in clear with each message: DH public key, PN, N.
+	HeaderSize = 32 + 4 + 4
+	// MaxSkip bounds how many message keys a single incoming message can make us derive and store.
+	MaxSkip = 1000
+)
+
+// Ratchet is one side's Double Ratchet state. It is plain data so it can be persisted as JSON.
 type Ratchet struct {
-	mu sync.Mutex
-
-	// DH Ephemeral Keypair
-	DHsLocal *ecdh.PrivateKey // Local ephemeral keypair
-	DHrPeer  *ecdh.PublicKey  // Remote peer's ephemeral public key
-
-	// Chains and Keys
-	RK  []byte // 32-byte Root Key
-	CKs []byte // 32-byte Sending Chain Key
-	CKr []byte // 32-byte Receiving Chain Key
-
-	// Sequence Numbers
-	Ns uint32 // Sending message counter
-	Nr uint32 // Receiving message counter
-	PN uint32 // Number of messages in previous sending chain
-
-	// Out-of-order skipped message key cache: map[ephemeral_pub_hex + seq]MessageKey
-	skippedKeys map[string][]byte
+	DHs      []byte            // our current X25519 private key
+	DHr      []byte            // the peer's current X25519 public key
+	RK       []byte            // root key
+	CKs, CKr []byte            // sending and receiving chain keys (nil until the chain exists)
+	Ns, Nr   uint32            // message numbers in the sending and receiving chains
+	PN       uint32            // length of our previous sending chain
+	Skipped  map[string][]byte // keys of messages not received yet, by "DHr:N"
 }
 
-// NewRatchet initializes a Double Ratchet session state given a shared secret derived from initial key exchange.
-func NewRatchet(sharedSecret []byte, isInitiator bool, localDH *ecdh.PrivateKey, remoteDHPub *ecdh.PublicKey) (*Ratchet, error) {
-	if len(sharedSecret) != 32 {
-		return nil, fmt.Errorf("ratchet: shared secret must be 32 bytes")
-	}
-
-	r := &Ratchet{
-		RK:          make([]byte, 32),
-		Ns:          1,
-		Nr:          1,
-		skippedKeys: make(map[string][]byte),
-	}
-	copy(r.RK, sharedSecret)
-
-	if isInitiator {
-		if remoteDHPub == nil {
-			return nil, fmt.Errorf("ratchet: initiator requires remote DH public key")
-		}
-		// Initiator generates fresh local ratchet keypair DHs
-		aliceRatchetDH, _, err := GenerateECDHKeyPair()
-		if err != nil {
-			return nil, err
-		}
-		r.DHsLocal = aliceRatchetDH
-		r.DHrPeer = remoteDHPub
-
-		// Perform initial DH step: DH(DH_A, DH_B)
-		dhSecret, err := ComputeECDHSharedSecret(r.DHsLocal, remoteDHPub)
-		if err != nil {
-			return nil, fmt.Errorf("ratchet: initial DH step failed: %w", err)
-		}
-		r.RK, r.CKs, err = DeriveRootStep(r.RK, dhSecret)
-		Zeroize(dhSecret)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		// Responder Bob keeps localDH (DH_B). DHrPeer remains nil until Alice's first message arrives
-		if localDH == nil {
-			return nil, fmt.Errorf("ratchet: responder requires local DH keypair")
-		}
-		r.DHsLocal = localDH
-	}
-
-	return r, nil
+// NewKeyPair returns a fresh X25519 key pair.
+func NewKeyPair() (priv, pub []byte) {
+	priv = make([]byte, curve25519.ScalarSize)
+	rand.Read(priv) // never fails since Go 1.24
+	pub, _ = curve25519.X25519(priv, curve25519.Basepoint)
+	return priv, pub
 }
 
-// RatchetEncrypt encrypts a plaintext message under the current sending chain key and advances the symmetric ratchet.
-func (r *Ratchet) RatchetEncrypt(plaintext []byte, staticAAD []byte, getAAD func(ephemeralPub []byte) []byte) (ephemeralPubBytes []byte, ciphertext []byte, sequence uint32, err error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if len(r.CKs) == 0 {
-		if r.DHrPeer == nil {
-			return nil, nil, 0, fmt.Errorf("ratchet: cannot send without remote DH public key")
-		}
-		// DH Ratchet step for sender if sending chain key is uninitialized
-		newLocalDH, _, err := GenerateECDHKeyPair()
-		if err != nil {
-			return nil, nil, 0, fmt.Errorf("ratchet: failed to generate new local DH keypair: %w", err)
-		}
-		r.DHsLocal = newLocalDH
-
-		dhSecretSend, err := ComputeECDHSharedSecret(r.DHsLocal, r.DHrPeer)
-		if err != nil {
-			return nil, nil, 0, fmt.Errorf("ratchet: DH send step failed: %w", err)
-		}
-
-		r.RK, r.CKs, err = DeriveRootStep(r.RK, dhSecretSend)
-		Zeroize(dhSecretSend)
-		if err != nil {
-			return nil, nil, 0, err
-		}
-
-		r.PN = r.Ns
-		r.Ns = 1
-	}
-
-	ephemeralPubBytes = r.DHsLocal.PublicKey().Bytes()
-	var aad []byte
-	if getAAD != nil {
-		aad = getAAD(ephemeralPubBytes)
-	} else {
-		aad = staticAAD
-	}
-
-	// Advance symmetric sending chain ratchet
-	nextCKs, messageKey, err := DeriveRatchetedKeys(r.CKs)
+// New starts a ratchet from the two handshake keys. Both sides derive the same first chain from
+// DH(ours, theirs): the responder sends on it, the initiator receives on it and immediately starts
+// its own sending chain with a fresh key, so either side can send first.
+func New(ours, theirs []byte, initiator bool) (*Ratchet, error) {
+	shared, err := curve25519.X25519(ours, theirs)
 	if err != nil {
-		return nil, nil, 0, fmt.Errorf("ratchet: failed to advance sending chain: %w", err)
+		return nil, fmt.Errorf("ratchet: %w", err)
 	}
+	r := &Ratchet{DHs: ours, DHr: theirs, Skipped: map[string][]byte{}}
+	if !initiator {
+		r.RK, r.CKs = kdfRK(nil, shared)
+		return r, nil
+	}
+	r.RK, r.CKr = kdfRK(nil, shared)
+	return r, r.turn()
+}
 
-	// Zeroize old chain key and store next chain key
-	Zeroize(r.CKs)
-	r.CKs = nextCKs
-
-	sequence = r.Ns
+// Encrypt seals plaintext with the next sending key. The returned header must travel with the
+// ciphertext; it is authenticated together with ad.
+func (r *Ratchet) Encrypt(plaintext, ad []byte) (header, ciphertext []byte) {
+	header, _ = curve25519.X25519(r.DHs, curve25519.Basepoint)
+	header = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(header, r.PN), r.Ns)
+	var mk []byte
+	r.CKs, mk = kdfCK(r.CKs)
 	r.Ns++
-
-	// Derived 24-byte nonce combining sequence number & CSPRNG for XChaCha20-Poly1305
-	nonce, err := SecureRandom(NonceSizeXChaCha20Poly1305)
-	if err != nil {
-		Zeroize(messageKey)
-		return nil, nil, 0, err
-	}
-
-	ciphertext, err = EncryptAEAD(messageKey, nonce, plaintext, aad)
-	Zeroize(messageKey)
-	if err != nil {
-		return nil, nil, 0, fmt.Errorf("ratchet: AEAD encryption failed: %w", err)
-	}
-
-	// Prepend nonce to ciphertext slice for transportation
-	fullCiphertext := append(nonce, ciphertext...)
-
-	return ephemeralPubBytes, fullCiphertext, sequence, nil
+	return header, aead(mk).Seal(nil, nonce, plaintext, slices.Concat(ad, header))
 }
 
-// RatchetDecrypt decrypts an incoming message and performs DH / Symmetric Ratchet steps as necessary.
-func (r *Ratchet) RatchetDecrypt(ephemeralPubBytes, fullCiphertext, aad []byte, sequence uint32) ([]byte, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if len(fullCiphertext) < NonceSizeXChaCha20Poly1305 {
-		return nil, fmt.Errorf("ratchet: ciphertext too short")
+// Decrypt opens a message. The state only changes if the message authenticates, so forged,
+// corrupted or replayed packets cannot desynchronize the session.
+func (r *Ratchet) Decrypt(header, ciphertext, ad []byte) ([]byte, error) {
+	if len(header) != HeaderSize {
+		return nil, errors.New("ratchet: malformed header")
+	}
+	dh, pn, n := header[:32], binary.BigEndian.Uint32(header[32:]), binary.BigEndian.Uint32(header[36:])
+	ad = slices.Concat(ad, header)
+	if mk, ok := r.Skipped[skipID(dh, n)]; ok {
+		pt, err := aead(mk).Open(nil, nonce, ciphertext, ad)
+		if err == nil {
+			delete(r.Skipped, skipID(dh, n))
+		}
+		return pt, err
 	}
 
-	nonce := fullCiphertext[:NonceSizeXChaCha20Poly1305]
-	ciphertext := fullCiphertext[NonceSizeXChaCha20Poly1305:]
-
-	peerPub, err := ecdh.X25519().NewPublicKey(ephemeralPubBytes)
-	if err != nil {
-		return nil, fmt.Errorf("ratchet: invalid peer ephemeral public key: %w", err)
+	s, skipped := *r, map[string][]byte{}
+	if !bytes.Equal(dh, s.DHr) {
+		if err := s.skip(pn, skipped); err != nil {
+			return nil, err
+		}
+		shared, err := curve25519.X25519(s.DHs, dh)
+		if err != nil {
+			return nil, fmt.Errorf("ratchet: %w", err)
+		}
+		s.DHr, s.Nr = bytes.Clone(dh), 0
+		s.RK, s.CKr = kdfRK(s.RK, shared)
+		if err := s.turn(); err != nil {
+			return nil, err
+		}
 	}
-
-	// Check if a new DH Ratchet step is triggered (peer sent a new ephemeral key)
-	if r.DHrPeer == nil || !r.DHrPeer.Equal(peerPub) {
-		// Skip remaining message keys in current receiving chain
-		r.DHrPeer = peerPub
-
-		// Perform DH Ratchet Step 1: Receiver step
-		dhSecretRecv, err := ComputeECDHSharedSecret(r.DHsLocal, r.DHrPeer)
-		if err != nil {
-			return nil, fmt.Errorf("ratchet: DH recv step failed: %w", err)
-		}
-		r.RK, r.CKr, err = DeriveRootStep(r.RK, dhSecretRecv)
-		Zeroize(dhSecretRecv)
-		if err != nil {
-			return nil, err
-		}
-
-		// Perform DH Ratchet Step 2: Sender step (generate new local DH keypair)
-		newLocalDH, newLocalDHPub, err := GenerateECDHKeyPair()
-		if err != nil {
-			return nil, err
-		}
-		r.DHsLocal = newLocalDH
-		_ = newLocalDHPub
-
-		dhSecretSend, err := ComputeECDHSharedSecret(r.DHsLocal, r.DHrPeer)
-		if err != nil {
-			return nil, fmt.Errorf("ratchet: DH send step failed: %w", err)
-		}
-		r.RK, r.CKs, err = DeriveRootStep(r.RK, dhSecretSend)
-		Zeroize(dhSecretSend)
-		if err != nil {
-			return nil, err
-		}
-
-		r.PN = r.Ns
-		r.Ns = 1
-		r.Nr = 1
+	if err := s.skip(n, skipped); err != nil {
+		return nil, err
 	}
-
-	// Advance symmetric receiving chain ratchet to current sequence number
-	for r.Nr < sequence {
-		nextCKr, skippedMK, err := DeriveRatchetedKeys(r.CKr)
-		if err != nil {
-			return nil, err
-		}
-		Zeroize(r.CKr)
-		r.CKr = nextCKr
-		skipKey := fmt.Sprintf("%x-%d", peerPub.Bytes(), r.Nr)
-		r.skippedKeys[skipKey] = skippedMK
-		r.Nr++
+	if s.Nr != n {
+		return nil, errors.New("ratchet: duplicate or expired message")
 	}
-
-	// Derive message key for current packet
-	nextCKr, messageKey, err := DeriveRatchetedKeys(r.CKr)
+	var mk []byte
+	s.CKr, mk = kdfCK(s.CKr)
+	s.Nr++
+	pt, err := aead(mk).Open(nil, nonce, ciphertext, ad)
 	if err != nil {
 		return nil, err
 	}
-	Zeroize(r.CKr)
-	r.CKr = nextCKr
-	r.Nr++
+	maps.Copy(s.Skipped, skipped)
+	*r = s
+	return pt, nil
+}
 
-	plaintext, err := DecryptAEAD(messageKey, nonce, ciphertext, aad)
-	Zeroize(messageKey)
+// turn replaces our DH key and starts a new sending chain.
+func (r *Ratchet) turn() error {
+	priv, _ := NewKeyPair()
+	shared, err := curve25519.X25519(priv, r.DHr)
 	if err != nil {
-		return nil, fmt.Errorf("ratchet: decryption failed: %w", err)
+		return fmt.Errorf("ratchet: %w", err)
 	}
+	r.DHs, r.PN, r.Ns = priv, r.Ns, 0
+	r.RK, r.CKs = kdfRK(r.RK, shared)
+	return nil
+}
 
-	return plaintext, nil
+// skip derives and stores the keys of receiving-chain messages before number until.
+func (r *Ratchet) skip(until uint32, into map[string][]byte) error {
+	if r.CKr == nil {
+		return nil
+	}
+	if uint64(until) > uint64(r.Nr)+MaxSkip {
+		return errors.New("ratchet: too many skipped messages")
+	}
+	for ; r.Nr < until; r.Nr++ {
+		var mk []byte
+		r.CKr, mk = kdfCK(r.CKr)
+		into[skipID(r.DHr, r.Nr)] = mk
+	}
+	return nil
+}
+
+func skipID(dh []byte, n uint32) string { return fmt.Sprintf("%x:%d", dh, n) }
+
+// kdfRK mixes a DH output into the root key, yielding the next root key and a new chain key.
+func kdfRK(rk, dh []byte) (root, chain []byte) {
+	out, _ := hkdf.Key(sha256.New, dh, rk, "palagos-v1-ratchet", 64)
+	return out[:32], out[32:]
+}
+
+// kdfCK advances a chain key and returns the next chain key and a one-time message key.
+func kdfCK(ck []byte) (next, mk []byte) {
+	h := func(b byte) []byte { m := hmac.New(sha256.New, ck); m.Write([]byte{b}); return m.Sum(nil) }
+	return h(2), h(1)
+}
+
+// Every message key encrypts exactly one message, so a constant nonce is safe.
+var nonce = make([]byte, chacha20poly1305.NonceSize)
+
+func aead(key []byte) cipher.AEAD {
+	a, _ := chacha20poly1305.New(key) // keys are always 32 bytes
+	return a
 }

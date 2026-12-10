@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pelagos</title>
+<style>
+  :root { --bg:#0B0E14; --panel:#121824; --line:#1F293D; --accent:#2563EB; --glow:#60A5FA; --in:#1A2332; --out:#1E3A8A; --text:#F3F4F6; --muted:#9CA3AF; --ok:#10B981; --warn:#F59E0B; }
+  * { box-sizing:border-box; margin:0; padding:0; font-family:system-ui,sans-serif; }
+  body { background:var(--bg); color:var(--text); height:100vh; display:flex; overflow:hidden; }
+  aside { width:320px; background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; }
+  header { padding:16px 20px; border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; }
+  header h2 { flex:1; font-size:1.05rem; }
+  button { background:var(--accent); color:#fff; border:0; padding:8px 12px; border-radius:8px; cursor:pointer; font-weight:600; }
+  button.ghost { background:#374151; }
+  #contacts { flex:1; overflow-y:auto; }
+  .contact { padding:14px 20px; border-bottom:1px solid rgba(255,255,255,.03); cursor:pointer; }
+  .contact:hover, .contact.active { background:#192233; }
+  .contact small, .muted { color:var(--muted); font-size:.78rem; }
+  main { flex:1; display:flex; flex-direction:column; }
+  #msgs { flex:1; padding:24px; overflow-y:auto; display:flex; flex-direction:column; gap:10px; }
+  .msg { max-width:60%; padding:10px 14px; border-radius:14px; line-height:1.4; white-space:pre-wrap; word-break:break-word; background:var(--in); align-self:flex-start; }
+  .msg.out { background:var(--out); align-self:flex-end; }
+  .msg.pending { opacity:.6; }
+  form.send { padding:16px 24px; background:var(--panel); border-top:1px solid var(--line); display:flex; gap:12px; }
+  input, textarea { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 14px; color:#fff; width:100%; font-size:.95rem; }
+  .badge { font-size:.75rem; padding:3px 10px; border-radius:12px; border:1px solid; }
+  .badge.ok { color:var(--ok); } .badge.wait { color:var(--warn); }
+  dialog { margin:auto; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:16px; padding:24px; width:480px; }
+  dialog::backdrop { background:rgba(0,0,0,.7); }
+  dialog form { display:flex; flex-direction:column; gap:12px; }
+  .code { font-family:monospace; word-break:break-all; background:var(--bg); padding:12px; border-radius:8px; }
+  .sn { font-family:monospace; font-size:1.1rem; letter-spacing:1px; color:var(--glow); line-height:1.8; }
+</style>
+</head>
+<body>
+<aside>
+  <header><h2>Pelagos</h2><button class="ghost" id="meBtn">Meu código</button><button id="addBtn">+</button></header>
+  <div id="contacts"></div>
+</aside>
+<main>
+  <header><div style="flex:1"><h3 id="title">Selecione uma conversa</h3><span class="muted" id="sub"></span></div><span id="badge"></span></header>
+  <div id="msgs"></div>
+  <form class="send" id="sendForm" hidden><input id="text" placeholder="Mensagem (criptografada ponta a ponta)" autocomplete="off"><button>Enviar</button></form>
+</main>
+
+<dialog id="meDlg"><form method="dialog">
+  <h3>Seu código de contato</h3>
+  <p class="muted">Entregue este código a quem vai falar com você. Ele contém só sua chave pública.</p>
+  <div class="code" id="myCode"></div>
+  <button type="button" id="copyBtn">Copiar</button><button class="ghost">Fechar</button>
+</form></dialog>
+
+<dialog id="addDlg"><form id="addForm">
+  <h3>Adicionar contato</h3>
+  <input id="cname" placeholder="Nome" required>
+  <textarea id="code" rows="3" placeholder="Código de contato" required></textarea>
+  <button>Salvar</button><button type="button" class="ghost" onclick="addDlg.close()">Cancelar</button>
+</form></dialog>
+
+<dialog id="verifyDlg"><form method="dialog">
+  <h3>Verificar contato</h3>
+  <p class="muted">Compare este número com o que aparece no aparelho do contato, pessoalmente. Se for igual, ninguém trocou as chaves no caminho.</p>
+  <div class="sn" id="sn"></div>
+  <button>Fechar</button>
+</form></dialog>
+
+<script>
+const token = location.hash.slice(1).replace(/^token=/, '') || sessionStorage.token || '';
+sessionStorage.token = token;
+history.replaceState(null, '', location.pathname);
+let current = null, contacts = [];
+
+async function api(path, body) {
+  const res = await fetch('/api/' + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body && JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text) e.textContent = text; return e; }
+
+async function refresh() {
+  contacts = await api('contacts');
+  const list = document.getElementById('contacts');
+  list.replaceChildren(...contacts.map(c => {
+    const d = el('div', 'contact' + (c.fingerprint === current ? ' active' : ''));
+    d.append(el('div', '', c.name), el('small', '', c.last ? c.last.text : c.fingerprint.slice(0, 16) + '…'));
+    d.onclick = () => { current = c.fingerprint; refresh(); };
+    return d;
+  }));
+  const c = contacts.find(c => c.fingerprint === current);
+  if (!c) return;
+  title.textContent = c.name;
+  sub.textContent = c.fingerprint.slice(0, 32) + '…';
+  badge.className = 'badge ' + (c.secure ? 'ok' : 'wait');
+  badge.textContent = c.secure ? 'Sessão segura · verificar' : 'Aguardando handshake';
+  badge.onclick = () => { sn.textContent = c.safety_number; verifyDlg.showModal(); };
+  sendForm.hidden = false;
+  const box = document.getElementById('msgs'), atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 8;
+  const list2 = await api('contacts/' + current + '/messages');
+  box.replaceChildren(...list2.map(m => el('div', 'msg' + (m.out ? ' out' : '') + (m.out && !m.sent ? ' pending' : ''), m.text)));
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+sendForm.onsubmit = async e => {
+  e.preventDefault();
+  if (!text.value.trim()) return;
+  await api('contacts/' + current + '/messages', { text: text.value });
+  text.value = '';
+  refresh();
+};
+addForm.onsubmit = async e => {
+  e.preventDefault();
+  try { const c = await api('contacts', { name: cname.value, code: code.value }); current = c.fingerprint; addDlg.close(); addForm.reset(); refresh(); }
+  catch (err) { alert(err.message); }
+};
+addBtn.onclick = () => addDlg.showModal();
+meBtn.onclick = async () => { myCode.textContent = (await api('me')).code; meDlg.showModal(); };
+copyBtn.onclick = () => navigator.clipboard.writeText(myCode.textContent);
+
+refresh().catch(err => { document.body.textContent = 'Acesso negado: abra o endereço com o token mostrado pelo palagos serve. ' + err.message; });
+setInterval(() => refresh().catch(() => {}), 2000);
+</script>
+</body>
+</html>

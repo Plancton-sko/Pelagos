@@ -1,24 +1,14 @@
-FROM golang:1.22-alpine AS builder
-
-WORKDIR /app
-
+FROM golang:1.27-alpine AS build
+WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
+COPY cmd cmd
+COPY pkg pkg
+RUN CGO_ENABLED=0 go build -trimpath -ldflags=-s -o /palagos-server ./cmd/palagos-server
 
-COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -o palagos-server ./cmd/palagos-server
-RUN CGO_ENABLED=0 GOOS=linux go build -o palagos ./cmd/palagos
-
-FROM alpine:3.19
-
-RUN apk add --no-cache tor bash netcat-openbsd
-
-WORKDIR /app
-COPY --from=builder /app/palagos-server /app/palagos-server
-COPY --from=builder /app/palagos /app/palagos
-COPY entrypoint.sh /app/entrypoint.sh
-RUN chmod +x /app/entrypoint.sh
-
-EXPOSE 8080 9050 9051
-
-ENTRYPOINT ["/app/entrypoint.sh"]
+FROM alpine:3.22
+RUN apk add --no-cache tor
+COPY --from=build /palagos-server /usr/local/bin/
+COPY entrypoint.sh /entrypoint.sh
+VOLUME /var/lib/tor /var/lib/palagos
+ENTRYPOINT ["/entrypoint.sh"]
