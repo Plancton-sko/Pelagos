@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"palagos/internal/fsutil"
 	"palagos/pkg/identity"
 	"palagos/pkg/protocol"
 	"palagos/pkg/relay"
@@ -36,8 +38,15 @@ type Config struct {
 	Logf            func(format string, args ...any) `json:"-"`
 }
 
-// A handshake left unanswered this long is restarted, e.g. after the relay expired our Init.
-const handshakeRetry = 6 * time.Hour
+const (
+	// A handshake left unanswered this long is restarted, e.g. after the relay expired our Init.
+	handshakeRetry = 6 * time.Hour
+	// MaxMessage bounds a message's size, well under a transport frame once encrypted.
+	MaxMessage = 32 << 10
+	// maxBatch bounds the messages encrypted per send attempt: if the connection then fails, the
+	// receiver has at most this many message keys to skip.
+	maxBatch = 100
+)
 
 // Node is a running Palagos client.
 type Node struct {
@@ -48,6 +57,7 @@ type Node struct {
 	id    ed25519.PrivateKey
 	me    identity.Fingerprint
 	vault *vault
+	lock  io.Closer
 	wake  chan struct{}
 
 	mu    sync.Mutex
@@ -56,14 +66,19 @@ type Node struct {
 	peers map[identity.Fingerprint]*transport.Conn // direct mode: connections we dialed
 }
 
-// Open loads the state file, creating a new identity if it does not exist.
+// Open loads the state file, creating a new identity if it does not exist. The profile stays locked
+// against other processes until Close: two processes on one state file would reuse message keys.
 func Open(cfg Config) (*Node, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
 	n := &Node{cfg: cfg, wake: make(chan struct{}, 1), peers: map[identity.Fingerprint]*transport.Conn{}}
 	var err error
+	if n.lock, err = fsutil.Lock(cfg.State); err != nil {
+		return nil, fmt.Errorf("profile %s: %w", cfg.State, err)
+	}
 	if n.vault, err = openVault(cfg.State, cfg.Passphrase, &n.st); err != nil {
+		n.lock.Close()
 		return nil, err
 	}
 	if n.st.Seed == nil {
@@ -75,8 +90,15 @@ func Open(cfg Config) (*Node, error) {
 	}
 	n.id = ed25519.NewKeyFromSeed(n.st.Seed)
 	n.me = identity.Of(n.public())
-	return n, n.vault.save(&n.st)
+	if err := n.vault.save(&n.st); err != nil {
+		n.lock.Close()
+		return nil, err
+	}
+	return n, nil
 }
+
+// Close releases the profile. Call it after Run has returned.
+func (n *Node) Close() error { return n.lock.Close() }
 
 func (n *Node) public() ed25519.PublicKey { return n.id.Public().(ed25519.PublicKey) }
 
@@ -115,6 +137,11 @@ func (n *Node) AddContact(name, code string) (ContactInfo, error) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	for other, c := range n.st.Contacts {
+		if other != fp && strings.EqualFold(c.Name, name) {
+			return ContactInfo{}, fmt.Errorf("another contact is already named %q", name)
+		}
+	}
 	c := n.st.Contacts[fp]
 	if c == nil {
 		c = &contact{Key: key}
@@ -172,6 +199,9 @@ func (n *Node) Send(fp identity.Fingerprint, text string) error {
 	if text = strings.TrimSpace(text); text == "" {
 		return errors.New("message is empty")
 	}
+	if len(text) > MaxMessage {
+		return fmt.Errorf("message is longer than %d bytes", MaxMessage)
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	c := n.st.Contacts[fp]
@@ -220,7 +250,9 @@ func (n *Node) save() error {
 }
 
 // flush sends every contact's queued handshake packets and unsent messages. It runs on one
-// goroutine only, so a message is never encrypted twice.
+// goroutine only, so a message is never encrypted twice. Nothing is encrypted, and no handshake
+// started, before a connection exists: each attempt that fails afterwards leaves the receiver a
+// gap in the ratchet to skip, and too large a gap breaks the session.
 func (n *Node) flush(ctx context.Context) {
 	n.mu.Lock()
 	fps := slices.Collect(maps.Keys(n.st.Contacts))
@@ -228,15 +260,28 @@ func (n *Node) flush(ctx context.Context) {
 	for _, fp := range fps {
 		n.mu.Lock()
 		c := n.st.Contacts[fp]
-		queued, msgs, pkts := n.outgoing(fp, c)
-		name, address := c.Name, c.Address
+		name, address, waiting := c.Name, c.Address, len(c.Queue) > 0 || len(c.unsent()) > 0
 		n.mu.Unlock()
-		if len(pkts) == 0 {
+		if !waiting {
 			continue
 		}
-		sent, err := n.transmit(ctx, fp, address, pkts)
-		if err != nil && err != errOffline {
-			n.cfg.Logf("sending to %s: %v", name, err)
+		conn, err := n.connect(ctx, fp, address)
+		if err != nil {
+			if err != errOffline {
+				n.cfg.Logf("connecting to %s: %v", name, err)
+			}
+			continue
+		}
+		n.mu.Lock()
+		queued, msgs, pkts := n.outgoing(fp, c)
+		n.mu.Unlock()
+		sent := 0
+		for ; sent < len(pkts); sent++ {
+			if err := conn.Send(pkts[sent]); err != nil {
+				n.cfg.Logf("sending to %s: %v", name, err)
+				conn.Close()
+				break
+			}
 		}
 		n.mu.Lock()
 		for _, p := range queued[:min(sent, len(queued))] {
@@ -247,19 +292,29 @@ func (n *Node) flush(ctx context.Context) {
 		for _, i := range msgs[:max(sent-len(queued), 0)] {
 			c.Messages[i].Sent = true
 		}
+		if sent == len(pkts) && len(msgs) == maxBatch {
+			n.kick() // more to send
+		}
 		n.save()
 		n.mu.Unlock()
 	}
 }
 
-// outgoing returns what c is waiting to receive: queued handshake packets, then unsent messages
-// encrypted for the session (msgs holds their indices). Without a session it starts a handshake.
-func (n *Node) outgoing(fp identity.Fingerprint, c *contact) (queued [][]byte, msgs []int, pkts [][]byte) {
+// unsent returns the indices of messages still to send.
+func (c *contact) unsent() (msgs []int) {
 	for i, m := range c.Messages {
 		if m.Out && !m.Sent {
 			msgs = append(msgs, i)
 		}
 	}
+	return msgs
+}
+
+// outgoing returns what c is waiting to receive: queued handshake packets, then unsent messages
+// encrypted for the session (msgs holds their indices). Without a session it starts a handshake.
+func (n *Node) outgoing(fp identity.Fingerprint, c *contact) (queued [][]byte, msgs []int, pkts [][]byte) {
+	msgs = c.unsent()
+	msgs = msgs[:min(len(msgs), maxBatch)]
 	session := c.newest()
 	if session == nil && len(msgs) > 0 && (c.Pending == nil || time.Since(time.Unix(0, int64(c.Pending.Epoch))) > handshakeRetry) {
 		epoch := uint64(time.Now().UnixNano())
@@ -288,47 +343,41 @@ func (n *Node) outgoing(fp identity.Fingerprint, c *contact) (queued [][]byte, m
 
 var errOffline = errors.New("relay is offline")
 
-// transmit writes packets for a contact and reports how many were written. A packet encrypted
-// but not written only leaves a gap in the ratchet, which the receiver skips.
-func (n *Node) transmit(ctx context.Context, fp identity.Fingerprint, address string, pkts [][]byte) (int, error) {
+// connect returns the connection to reach a contact: the relay's, or in direct mode one to the
+// contact, dialed if needed.
+func (n *Node) connect(ctx context.Context, fp identity.Fingerprint, address string) (*transport.Conn, error) {
 	n.mu.Lock()
 	c := n.relay
 	if n.cfg.Relay == "" {
 		c = n.peers[fp]
 	}
 	n.mu.Unlock()
-	if c == nil && n.cfg.Relay != "" {
-		return 0, errOffline
+	switch {
+	case c != nil:
+		return c, nil
+	case n.cfg.Relay != "":
+		return nil, errOffline
+	case address == "":
+		return nil, errors.New("contact has no address for direct connections")
 	}
-	if c == nil {
-		if address == "" {
-			return 0, errors.New("contact has no address for direct connections")
-		}
-		dctx, cancel := context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		var err error
-		if c, err = transport.Dial(dctx, address, n.cfg.Socks); err != nil {
-			return 0, err
-		}
+	dctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	c, err := transport.Dial(dctx, address, n.cfg.Socks)
+	if err != nil {
+		return nil, err
+	}
+	n.mu.Lock()
+	n.peers[fp] = c
+	n.mu.Unlock()
+	go func() {
+		n.serve(c, false)
 		n.mu.Lock()
-		n.peers[fp] = c
-		n.mu.Unlock()
-		go func() {
-			n.serve(c, false)
-			n.mu.Lock()
-			if n.peers[fp] == c {
-				delete(n.peers, fp)
-			}
-			n.mu.Unlock()
-		}()
-	}
-	for i, p := range pkts {
-		if err := c.Send(p); err != nil {
-			c.Close()
-			return i, err
+		if n.peers[fp] == c {
+			delete(n.peers, fp)
 		}
-	}
-	return len(pkts), nil
+		n.mu.Unlock()
+	}()
+	return c, nil
 }
 
 // serve reads packets from a connection until it fails.
@@ -343,7 +392,9 @@ func (n *Node) serve(c *transport.Conn, viaRelay bool) error {
 		if len(p) <= 1 { // keep-alive
 			continue
 		}
-		n.receive(p)
+		if err := n.receive(p); err != nil {
+			return err // not acknowledged: the relay delivers it again
+		}
 		if viaRelay {
 			if err := relay.Ack(c); err != nil {
 				return err
@@ -352,25 +403,26 @@ func (n *Node) serve(c *transport.Conn, viaRelay bool) error {
 	}
 }
 
-// receive handles one incoming packet. Packets from people who are not contacts are dropped.
-func (n *Node) receive(raw []byte) {
+// receive handles one incoming packet. Invalid packets, and those from people who are not
+// contacts, are dropped; the only error returned is failing to save one that was accepted.
+func (n *Node) receive(raw []byte) error {
 	p, err := protocol.Parse(raw)
 	if err != nil || p.To != n.me {
-		return
+		return nil
 	}
 	n.mu.Lock()
 	c := n.st.Contacts[p.From]
 	if c == nil {
 		n.mu.Unlock()
 		n.cfg.Logf("dropped a packet from unknown sender %s", p.From)
-		return
+		return nil
 	}
 	var got *Message
 	switch s := c.session(p.Epoch); p.Type {
 	case protocol.TypeInit:
 		switch {
 		case s != nil: // retransmitted: our Resp may have been lost
-			if s.Resp != nil {
+			if s.Resp != nil && !slices.ContainsFunc(c.Queue, func(q []byte) bool { return bytes.Equal(q, s.Resp) }) {
 				c.Queue = append(c.Queue, s.Resp)
 			}
 		case len(c.Sessions) == maxSessions && p.Epoch < c.Sessions[0].Epoch:
@@ -400,8 +452,9 @@ func (n *Node) receive(raw []byte) {
 			c.Messages = append(c.Messages, *got)
 		}
 	}
+	var saveErr error
 	if err == nil {
-		n.save()
+		saveErr = n.save()
 		n.kick()
 	}
 	name, cb := c.Name, n.OnMessage
@@ -411,6 +464,7 @@ func (n *Node) receive(raw []byte) {
 	} else if got != nil && cb != nil {
 		cb(p.From, name, *got)
 	}
+	return saveErr
 }
 
 // relayLoop keeps a logged-in connection to the relay, reconnecting with backoff.

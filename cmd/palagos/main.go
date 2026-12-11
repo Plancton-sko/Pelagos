@@ -13,8 +13,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"palagos/pkg/client"
 	"palagos/pkg/identity"
@@ -122,7 +124,19 @@ func show(name string, m client.Message) {
 	if m.Out {
 		name = "you"
 	}
-	fmt.Printf("[%s] %s: %s\n", m.At.Format("02/01 15:04"), name, m.Text)
+	fmt.Printf("[%s] %s: %s\n", m.At.Format("02/01 15:04"), name, printable(m.Text))
+}
+
+// printable neutralizes what a peer could use to rewrite the terminal: escape sequences, carriage
+// returns and bidi overrides. Continuation lines are indented so they cannot pose as new messages.
+func printable(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r != '\n' && (unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r)) {
+			return '\uFFFD'
+		}
+		return r
+	}, s)
+	return strings.ReplaceAll(s, "\n", "\n    ")
 }
 
 func serve(ctx context.Context, n *client.Node, addr string) {
@@ -131,7 +145,7 @@ func serve(ctx context.Context, n *client.Node, addr string) {
 		log.Fatal(err)
 	}
 	token := rand.Text()
-	srv := &http.Server{Handler: n.Handler(token)}
+	srv := &http.Server{Handler: n.Handler(token), ReadHeaderTimeout: 10 * time.Second}
 	context.AfterFunc(ctx, func() { srv.Close() })
 	go srv.Serve(l)
 	fmt.Printf("Web UI:    http://%s/#token=%s\nAPI token: %s\n", l.Addr(), token, token)

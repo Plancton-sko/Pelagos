@@ -121,8 +121,8 @@ func TestMailboxLimits(t *testing.T) {
 		r.route(aliceFP, pkt(i))
 	}
 	b := r.boxes[bobFP]
-	if len(b.queue) != MailboxSize || !bytes.Equal(b.queue[0].Packet, pkt(5)) {
-		t.Fatalf("queue holds %d packets; the oldest should have been dropped first", len(b.queue))
+	if len(b.queue) != MailboxSize || !bytes.Equal(b.queue[0].Packet, pkt(0)) {
+		t.Fatalf("queue holds %d packets; a full mailbox must refuse new ones, not evict queued ones", len(b.queue))
 	}
 	if r.size != MailboxSize*len(pkt(0)) {
 		t.Fatalf("size accounting: %d", r.size)

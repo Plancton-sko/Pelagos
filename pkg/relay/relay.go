@@ -11,12 +11,14 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"os"
 	"slices"
 	"sync"
 	"time"
 
+	"palagos/internal/fsutil"
 	"palagos/pkg/identity"
 	"palagos/pkg/protocol"
 	"palagos/pkg/transport"
@@ -24,7 +26,7 @@ import (
 
 const (
 	MailboxTTL  = 72 * time.Hour               // queued packets older than this are dropped
-	MailboxSize = 1000                         // packets queued per recipient; the oldest go first
+	MailboxSize = 1000                         // packets queued per recipient; more are refused
 	MaxBytes    = 256 << 20                    // total bytes queued across all recipients
 	Heartbeat   = 2 * time.Minute              // idle interval between empty keep-alive frames
 	Timeout     = 2*Heartbeat + 30*time.Second // silence after which a connection is dead
@@ -88,7 +90,8 @@ func (r *Relay) Serve(l net.Listener) error {
 	}
 }
 
-// Maintain expires old packets and persists the mailboxes every minute, and once more when ctx ends.
+// Maintain expires old packets and persists the mailboxes every minute, and once more when ctx
+// ends. A failed save is logged and retried: the relay keeps serving from memory meanwhile.
 func (r *Relay) Maintain(ctx context.Context) error {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
@@ -99,7 +102,7 @@ func (r *Relay) Maintain(ctx context.Context) error {
 		case <-t.C:
 			r.expire()
 			if err := r.save(); err != nil {
-				return err
+				log.Printf("relay: saving mailboxes: %v", err)
 			}
 		}
 	}
@@ -183,7 +186,9 @@ func (r *Relay) deliver(c *transport.Conn, b *box, wake chan struct{}) {
 	}
 }
 
-// route queues a packet for its recipient. Clients may only send packets in their own name.
+// route queues a packet for its recipient. Clients may only send packets in their own name. A
+// full mailbox refuses new packets rather than evicting queued ones, so flooding it cannot erase
+// messages already waiting.
 func (r *Relay) route(from identity.Fingerprint, raw []byte) {
 	p, err := protocol.Parse(raw)
 	if err != nil || p.From != from {
@@ -191,13 +196,10 @@ func (r *Relay) route(from identity.Fingerprint, raw []byte) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.size+len(raw) > MaxBytes {
+	if b := r.boxes[p.To]; r.size+len(raw) > MaxBytes || b != nil && len(b.queue) >= MailboxSize {
 		return
 	}
 	b := r.box(p.To)
-	if len(b.queue) >= MailboxSize {
-		r.drop(b, 1)
-	}
 	b.queue = append(b.queue, Item{raw, time.Now()})
 	r.size += len(raw)
 	r.dirty = true
@@ -254,13 +256,15 @@ func (r *Relay) save() error {
 	data, err := json.Marshal(saved)
 	r.dirty = false
 	r.mu.Unlock()
+	if err == nil {
+		err = fsutil.WriteFile(r.path, data)
+	}
 	if err != nil {
-		return err
+		r.mu.Lock()
+		r.dirty = true
+		r.mu.Unlock()
 	}
-	if err := os.WriteFile(r.path+".tmp", data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(r.path+".tmp", r.path)
+	return err
 }
 
 // accept runs the server side of the login: the client proves it owns an identity key by signing

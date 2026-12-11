@@ -18,12 +18,17 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"sync"
+	"time"
 	"unsafe"
 
 	"palagos/pkg/client"
 )
 
-var stop context.CancelFunc
+var (
+	mu      sync.Mutex
+	running func() // stops the running node and waits until it has released its profile
+)
 
 // Palagos_Start opens the node described by configJSON (the fields of client.Config, e.g.
 // {"State": "/data/palagos.json", "Relay": "xxx.onion:9090", "Socks": "127.0.0.1:9050"}) and
@@ -43,24 +48,30 @@ func start(configJSON string) (url, token string, err error) {
 	if err = json.Unmarshal([]byte(configJSON), &cfg); err != nil {
 		return
 	}
+	mu.Lock()
+	defer mu.Unlock()
+	stopLocked()
 	n, err := client.Open(cfg)
 	if err != nil {
 		return
 	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
+		n.Close()
 		return
 	}
-	if stop != nil {
-		stop()
-	}
-	var ctx context.Context
-	ctx, stop = context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	token = rand.Text()
-	srv := &http.Server{Handler: n.Handler(token)}
-	context.AfterFunc(ctx, func() { srv.Close() })
+	srv := &http.Server{Handler: n.Handler(token), ReadHeaderTimeout: 10 * time.Second}
 	go srv.Serve(l)
-	go n.Run(ctx)
+	go func() {
+		n.Run(ctx)
+		srv.Close()
+		n.Close()
+		close(done)
+	}()
+	running = func() { cancel(); <-done }
 	return "http://" + l.Addr().String(), token, nil
 }
 
@@ -68,9 +79,15 @@ func start(configJSON string) (url, token string, err error) {
 //
 //export Palagos_Stop
 func Palagos_Stop() {
-	if stop != nil {
-		stop()
-		stop = nil
+	mu.Lock()
+	defer mu.Unlock()
+	stopLocked()
+}
+
+func stopLocked() {
+	if running != nil {
+		running()
+		running = nil
 	}
 }
 

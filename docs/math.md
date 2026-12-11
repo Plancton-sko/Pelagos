@@ -157,7 +157,7 @@ $$a = \left( \sum_{i=1}^{k} m_i r^{k-i+1} \right) + s \pmod{2^{130} - 5}$$
 
 ### Nonce
 
-Every message key $MK_i$ encrypts exactly one message, so the pair $(MK_i, \text{nonce})$ never repeats even with a constant all-zero nonce. No nonce travels on the wire.
+Every message key $MK_i$ encrypts one message, so in normal operation $(MK_i, \text{nonce})$ never repeats. The nonce is nevertheless 24 random bytes (XChaCha20), sent before the ciphertext: if the ratchet state ever goes back in time (a restored backup), the same $MK_i$ encrypts a second message, and only a fresh nonce keeps the two keystreams apart. With 192-bit random nonces, a collision under one key has probability about $q^2 / 2^{193}$ for $q$ messages, which is negligible.
 
 ### Associated Data
 

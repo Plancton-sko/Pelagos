@@ -8,14 +8,15 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"time"
 
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/chacha20poly1305"
 
+	"palagos/internal/fsutil"
 	"palagos/pkg/identity"
 	"palagos/pkg/protocol"
 )
@@ -86,8 +87,11 @@ const magic = "PALAGOS1"
 func openVault(path, passphrase string, st *state) (*vault, error) {
 	v := &vault{path: path}
 	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
+	switch {
+	case os.IsNotExist(err):
 		data, err = nil, nil
+	case err == nil && len(data) == 0: // never written empty: refuse rather than replace the identity
+		return nil, fmt.Errorf("state file %s is empty", path)
 	}
 	if err != nil {
 		return nil, err
@@ -129,11 +133,5 @@ func (v *vault) save(st *state) error {
 		rand.Read(nonce)
 		data = slices.Concat([]byte(magic), v.salt, nonce, v.aead.Seal(nil, nonce, data, nil))
 	}
-	if err := os.MkdirAll(filepath.Dir(v.path), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(v.path+".tmp", data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(v.path+".tmp", v.path)
+	return fsutil.WriteFile(v.path, data)
 }

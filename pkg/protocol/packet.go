@@ -10,7 +10,7 @@ import (
 )
 
 // Version is the wire format version, the first byte of every packet.
-const Version = 2
+const Version = 3
 
 // Packet types.
 const (

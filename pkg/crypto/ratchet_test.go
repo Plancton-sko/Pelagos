@@ -1,8 +1,10 @@
 package crypto
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 )
 
@@ -99,5 +101,47 @@ func TestSkipLimit(t *testing.T) {
 	}
 	if _, err := bob.Decrypt(send(alice, "x").header, nil, nil); err == nil {
 		t.Fatal("skipping more than MaxSkip messages accepted")
+	}
+}
+
+// Before the initiator's first message the responder has no receiving chain. A key derived from
+// an empty chain would be public, so such messages must be refused, not decrypted.
+func TestNoForgeryBeforeFirstMessage(t *testing.T) {
+	b, _ := NewKeyPair()
+	_, aPub := NewKeyPair()
+	bob, err := New(b, aPub, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, publicKey := kdfCK(nil)
+	header := append(bytes.Clone(aPub), make([]byte, 8)...)
+	forged := seal(publicKey, []byte("forged"), slices.Concat([]byte("ad"), header))
+	if _, err := bob.Decrypt(header, forged, []byte("ad")); err == nil {
+		t.Fatal("forged message accepted")
+	}
+}
+
+func TestSkippedKeysAreBounded(t *testing.T) {
+	alice, bob := pair(t)
+	for range 3 {
+		for range MaxSkip - 1 {
+			send(alice, "lost")
+		}
+		recv(t, bob, send(alice, "delivered"), "delivered")
+		recv(t, alice, send(bob, "reply"), "reply") // new DH turn on both sides
+	}
+	if len(bob.Skipped) > MaxStored {
+		t.Fatalf("%d skipped keys kept, limit %d", len(bob.Skipped), MaxStored)
+	}
+}
+
+func TestReusedMessageKeyStillSafe(t *testing.T) {
+	alice, _ := pair(t)
+	saved, _ := json.Marshal(alice)
+	h1, c1 := alice.Encrypt([]byte("same position"), nil)
+	json.Unmarshal(saved, alice) // a restored backup encrypts again from the same position
+	h2, c2 := alice.Encrypt([]byte("same position"), nil)
+	if !bytes.Equal(h1, h2) || bytes.Equal(c1, c2) {
+		t.Fatal("a reused message key must still give a different ciphertext (random nonce)")
 	}
 }

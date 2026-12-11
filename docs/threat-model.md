@@ -4,7 +4,9 @@
 |---|---|---|---|
 | **Passive network observer** | Records all traffic | **Yes.** Content is encrypted. Over Tor, IP addresses and locations are hidden. | Without Tor (`-socks ""`), IP addresses are visible. Packet sizes and timing are always visible. |
 | **Active network attacker** | Drops, injects, modifies or replays packets | **Yes.** AEAD over header and body, signed handshakes, and message keys used only once. Forged or corrupted packets do not affect the session. | Can block communication (denial of service). |
-| **Malicious relay** | Full control of the relay | **Content: yes.** The relay holds no keys and cannot forge packets. It cannot drain another user's mailbox, because login requires a signature. | It sees which fingerprints exchange packets, when, and how large they are. It can drop, delay or reorder packets. |
+| **Malicious relay** | Full control of the relay | **Content: yes.** The relay holds no keys and cannot forge packets. It cannot drain another user's mailbox, because login requires a signature. | It sees which fingerprints exchange packets, when, and how large they are. It can drop, delay or reorder packets. A message counts as sent once the relay has it; the sender gets no delivery receipt. |
+| **Flooding a relay** | Logs in under many identities and sends junk | **Partly.** Messages already queued are never evicted, and junk from non-contacts is dropped by the recipient. | New identities are free, so a flood can fill a mailbox (1000 packets) or the relay (256 MiB) and block new messages until they expire or are fetched. |
+| **Malicious contact** | Sends crafted messages | **Yes.** Messages are limited to 32 KiB; the terminal client replaces control characters and bidi overrides, and the web UI renders text only. | |
 | **Key substitution when exchanging contact codes** | Replaces a contact code in transit | **Yes, if users compare safety numbers.** A forged half requires a ~2¹⁰⁰ second preimage. | Users who skip the comparison are not protected. |
 | **Later compromise of keys** | Steals the current state, then reads old traffic | **Forward secrecy.** Message keys are deleted after use; chain keys are one-way. | The message history is in the state file, so encrypt it. |
 | **Temporary state theft** | Reads the state once, then loses access | **Post-compromise security.** The next DH ratchet step adds fresh secrets. | Not if the attacker keeps access to the device. |
@@ -16,7 +18,7 @@
 
 - Contact codes are exchanged over any channel, and their authenticity is checked by comparing safety numbers in person.
 - Tor protects network metadata only as well as Tor itself does.
-- One process at a time per state file. Two processes using the same profile would overwrite each other's ratchet state.
+- One process at a time per state file. This is enforced with a lock file (`<state>.lock`), because two processes on one profile would reuse ratchet state.
 
 ## Metadata that remains visible
 

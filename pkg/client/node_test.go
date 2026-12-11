@@ -2,7 +2,10 @@ package client
 
 import (
 	"bytes"
+	"context"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"palagos/pkg/identity"
@@ -21,6 +24,7 @@ func newNode(t *testing.T, path string) *Node {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Close() })
 	return n
 }
 
@@ -83,12 +87,15 @@ func TestRetransmittedInitGetsTheSameResp(t *testing.T) {
 	b.receive(init)
 	b.receive(init) // the relay delivers at least once
 	resps := take(b, a)
-	if len(resps) != 2 || !bytes.Equal(resps[0], resps[1]) || sessions(b, a) != 1 {
-		t.Fatalf("got %d responses and %d sessions, want 2 identical responses and 1 session", len(resps), sessions(b, a))
+	if len(resps) != 1 || sessions(b, a) != 1 {
+		t.Fatalf("got %d responses and %d sessions, want 1 of each", len(resps), sessions(b, a))
 	}
-	for _, p := range resps {
-		a.receive(p)
+	b.receive(init) // a retransmits: our Resp was lost
+	again := take(b, a)
+	if len(again) != 1 || !bytes.Equal(again[0], resps[0]) || sessions(b, a) != 1 {
+		t.Fatal("a retransmitted Init must get the same Resp")
 	}
+	a.receive(again[0])
 	deliver(a, b)
 	if got := texts(t, b, a); len(got) != 1 || got[0] != "hi" {
 		t.Fatalf("b received %q", got)
@@ -123,6 +130,7 @@ func TestCrashBeforeWriteDoesNotReuseKeys(t *testing.T) {
 	a.mu.Lock()
 	_, _, lost := a.outgoing(b.me, a.st.Contacts[b.me]) // encrypted, then the process dies
 	a.mu.Unlock()
+	a.Close() // the process died
 
 	a = newNode(t, path)
 	retry := take(a, b)
@@ -224,5 +232,67 @@ func TestFindAndValidation(t *testing.T) {
 	}
 	if _, err := a.AddContact(" ", b.Code()); err == nil {
 		t.Fatal("empty name accepted")
+	}
+}
+
+// Without a connection nothing is encrypted: offline retries used to open a gap in the ratchet each
+// time, until the receiver refused to skip that many keys and the session broke.
+func TestOfflineRetriesDoNotBreakTheSession(t *testing.T) {
+	a, b := newNode(t, ""), newNode(t, "")
+	befriend(t, a, b)
+	a.cfg.Relay = "relay.invalid:1" // never connected
+	a.Send(b.me, "1")
+	for range 3 {
+		a.flush(context.Background())
+	}
+	if c := a.st.Contacts[b.me]; c.Pending != nil || len(c.Queue) > 0 {
+		t.Fatal("handshake started without a connection")
+	}
+	deliver(a, b)
+	deliver(b, a)
+	deliver(a, b)
+	a.Send(b.me, "2")
+	for range 1100 {
+		a.flush(context.Background())
+	}
+	deliver(a, b)
+	if got := texts(t, b, a); strings.Join(got, ",") != "1,2" {
+		t.Fatalf("b received %q", got)
+	}
+}
+
+func TestProfileSafety(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "p.json")
+	newNode(t, path)
+	if _, err := Open(Config{State: path}); err == nil {
+		t.Fatal("a second process opened a profile in use")
+	}
+	empty := filepath.Join(t.TempDir(), "empty.json")
+	os.WriteFile(empty, nil, 0o600)
+	if _, err := Open(Config{State: empty}); err == nil {
+		t.Fatal("an empty state file was replaced by a new identity")
+	}
+}
+
+func TestContactAndMessageLimits(t *testing.T) {
+	a, b, c := newNode(t, ""), newNode(t, ""), newNode(t, "")
+	befriend(t, a, b)
+	if _, err := a.AddContact("B", c.Code()); err == nil {
+		t.Fatal("two contacts with the same name")
+	}
+	if _, err := a.AddContact("b", b.Code()); err != nil {
+		t.Fatal("re-adding a contact under its own name failed")
+	}
+	if err := a.Send(b.me, strings.Repeat("x", MaxMessage+1)); err == nil {
+		t.Fatal("oversized message accepted")
+	}
+	if err := a.Send(b.me, strings.Repeat("x", MaxMessage)); err != nil {
+		t.Fatal(err)
+	}
+	deliver(a, b)
+	deliver(b, a)
+	deliver(a, b)
+	if got := texts(t, b, a); len(got) != 1 || len(got[0]) != MaxMessage {
+		t.Fatal("largest message not delivered")
 	}
 }

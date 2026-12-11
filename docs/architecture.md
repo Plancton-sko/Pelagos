@@ -15,7 +15,7 @@
    sessions                codes, safety numbers        onion services (control port)
            │
            ▼
-   pkg/crypto: Double Ratchet (X25519, HKDF, HMAC, ChaCha20-Poly1305)
+   pkg/crypto: Double Ratchet (X25519, HKDF, HMAC, XChaCha20-Poly1305)
 
    pkg/relay + cmd/palagos-server: zero-trust store-and-forward relay
 ```
@@ -31,6 +31,7 @@
 | `pkg/relay` | The relay server, plus the client side of its login. |
 | `pkg/client` | `Node`, the engine; `Handler`, the HTTP API and the embedded web UI. |
 | `pkg/bridge` | C exports (`Palagos_Start`, `Palagos_Stop`, `Palagos_Free`) that run a `Node` and its HTTP API inside a native app. |
+| `internal/fsutil` | Atomic, fsynced file replacement for the state file and the relay's mailboxes; the profile lock. |
 
 ## How a message travels
 

@@ -1,12 +1,12 @@
 # Palagos Wire Protocol
 
-Version 2. Integers are big-endian. Each packet travels in one transport frame (see §4), so its length is implicit.
+Version 3. Integers are big-endian. Each packet travels in one transport frame (see §4), so its length is implicit.
 
 ## 1. Packet
 
 ```text
  offset  size  field
-      0     1  Version (2)
+      0     1  Version (3)
       1     1  Type: 1 Init, 2 Resp, 3 Data
       2     8  Epoch: session id (see §2)
      10    32  Sender fingerprint    = SHA-256(sender's Ed25519 public key)
@@ -20,7 +20,7 @@ The first 74 bytes are the **prefix**. The relay reads only the recipient finger
 |---|---|
 | Init | `a` (32, X25519) ‖ Ed25519 signature over `prefix ‖ a` |
 | Resp | `b` (32, X25519) ‖ Ed25519 signature over `prefix ‖ b ‖ a` |
-| Data | `DHs` (32) ‖ `PN` (4) ‖ `N` (4) ‖ ChaCha20-Poly1305 ciphertext, AD = `prefix ‖ DHs ‖ PN ‖ N` |
+| Data | `DHs` (32) ‖ `PN` (4) ‖ `N` (4) ‖ nonce (24) ‖ XChaCha20-Poly1305 ciphertext, AD = `prefix ‖ DHs ‖ PN ‖ N` |
 
 Data packets carry no signature: the AEAD under a key only the two peers hold already authenticates them, and the absence of signatures keeps conversations deniable.
 
@@ -59,7 +59,7 @@ Each frame is a 4-byte length followed by the payload, at most 64 KiB. Over a re
 2. The client answers with `public key (32) ‖ Ed25519 signature over "palagos-v1-relay-login" ‖ challenge`.
 3. The relay then delivers, in order, every packet queued for that fingerprint, followed by new ones as they arrive. It deletes a packet only once the client acknowledges it, after the client has processed and saved it. Delivery is therefore at-least-once; duplicates fail decryption harmlessly.
 
-Limits: 1000 packets per recipient (the oldest are dropped first), 256 MiB in total, 72 hours per packet. With `-data`, queued packets survive relay restarts.
+Limits: 1000 packets per recipient, 256 MiB in total, 72 hours per packet. A full mailbox refuses new packets instead of evicting queued ones, so flooding it cannot erase messages already waiting. With `-data`, queued packets survive relay restarts.
 
 ## 6. Client state file
 

@@ -143,6 +143,8 @@ pass "encrypted state file (0600, wrong passphrase rejected)"
 stage "6. HTTP API and web UI"
 serve web1 -socks= -relay "127.0.0.1:$RELAY_PORT"
 serve web2 -socks= -relay "127.0.0.1:$RELAY_PORT"
+"$TMP/palagos" -state "$TMP/web1.json" id >/dev/null 2>&1 && fail "a second process opened a profile in use"
+pass "a profile in use is locked against a second process"
 [[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT_web1/api/me") == 401 ]] || fail "API without token"
 curl -sf "http://127.0.0.1:$PORT_web1/" | grep -q '<title>Pelagos</title>' || fail "web UI"
 curl -sI "http://127.0.0.1:$PORT_web1/" | grep -qi 'content-security-policy' || fail "CSP header"
@@ -213,7 +215,7 @@ if [[ -n $TOR ]]; then
 	serve tordirect2 -socks "127.0.0.1:$SOCKS" -tor-control "127.0.0.1:$CONTROL"
 	api tordirect1 GET /me | json 'd["code"]' | grep -q '\.onion:9090$' || fail "direct-mode code has no onion address"
 	conversation tordirect1 tordirect2 300
-	pass "direct mode between two onion services (cookie auth via PROTOCOLINFO)"
+	pass "direct mode between two onion services (SAFECOOKIE auth via PROTOCOLINFO)"
 else
 	skip "no tor binary (set TOR=/path/to/tor)"
 fi

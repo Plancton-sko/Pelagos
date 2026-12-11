@@ -33,15 +33,16 @@ func open(t *testing.T, dir, name, relayAddr string) *client.Node {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Close() })
 	return n
 }
 
-// run starts n and returns a function that stops it.
+// run starts n and returns a function that stops it and releases its profile.
 func run(n *client.Node) (stop func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { n.Run(ctx); close(done) }()
-	return func() { cancel(); <-done }
+	return func() { cancel(); <-done; n.Close() }
 }
 
 func eventually(t *testing.T, what string, cond func() bool) {
@@ -96,6 +97,7 @@ func TestRelayNeverOnlineTogether(t *testing.T) {
 	relayAddr, dir := startRelay(t), t.TempDir()
 	alice, bob := open(t, dir, "alice", relayAddr), open(t, dir, "bob", relayAddr)
 	introduce(t, alice, bob)
+	bob.Close()
 
 	send(t, alice, "bob", "oi bob")
 	stop := run(alice) // sends the handshake; the message waits for the session
@@ -164,6 +166,7 @@ func TestEncryptedState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	n.Close()
 	for _, pass := range []string{"", "wrong"} {
 		if _, err := client.Open(client.Config{State: path, Passphrase: pass}); err == nil {
 			t.Fatalf("opened encrypted state with passphrase %q", pass)

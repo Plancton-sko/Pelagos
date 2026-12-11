@@ -4,7 +4,6 @@ package crypto
 
 import (
 	"bytes"
-	"crypto/cipher"
 	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/rand"
@@ -24,6 +23,8 @@ const (
 	HeaderSize = 32 + 4 + 4
 	// MaxSkip bounds how many message keys a single incoming message can make us derive and store.
 	MaxSkip = 1000
+	// MaxStored bounds the skipped keys kept in total; beyond it, arbitrary ones are forgotten.
+	MaxStored = 2 * MaxSkip
 )
 
 // Ratchet is one side's Double Ratchet state. It is plain data so it can be persisted as JSON.
@@ -70,7 +71,7 @@ func (r *Ratchet) Encrypt(plaintext, ad []byte) (header, ciphertext []byte) {
 	var mk []byte
 	r.CKs, mk = kdfCK(r.CKs)
 	r.Ns++
-	return header, aead(mk).Seal(nil, nonce, plaintext, slices.Concat(ad, header))
+	return header, seal(mk, plaintext, slices.Concat(ad, header))
 }
 
 // Decrypt opens a message. The state only changes if the message authenticates, so forged,
@@ -82,7 +83,7 @@ func (r *Ratchet) Decrypt(header, ciphertext, ad []byte) ([]byte, error) {
 	dh, pn, n := header[:32], binary.BigEndian.Uint32(header[32:]), binary.BigEndian.Uint32(header[36:])
 	ad = slices.Concat(ad, header)
 	if mk, ok := r.Skipped[skipID(dh, n)]; ok {
-		pt, err := aead(mk).Open(nil, nonce, ciphertext, ad)
+		pt, err := open(mk, ciphertext, ad)
 		if err == nil {
 			delete(r.Skipped, skipID(dh, n))
 		}
@@ -107,17 +108,26 @@ func (r *Ratchet) Decrypt(header, ciphertext, ad []byte) ([]byte, error) {
 	if err := s.skip(n, skipped); err != nil {
 		return nil, err
 	}
+	if s.CKr == nil { // the responder before the initiator's first message: nothing to receive on
+		return nil, errors.New("ratchet: no receiving chain")
+	}
 	if s.Nr != n {
 		return nil, errors.New("ratchet: duplicate or expired message")
 	}
 	var mk []byte
 	s.CKr, mk = kdfCK(s.CKr)
 	s.Nr++
-	pt, err := aead(mk).Open(nil, nonce, ciphertext, ad)
+	pt, err := open(mk, ciphertext, ad)
 	if err != nil {
 		return nil, err
 	}
 	maps.Copy(s.Skipped, skipped)
+	for k := range s.Skipped {
+		if len(s.Skipped) <= MaxStored {
+			break
+		}
+		delete(s.Skipped, k)
+	}
 	*r = s
 	return pt, nil
 }
@@ -164,10 +174,20 @@ func kdfCK(ck []byte) (next, mk []byte) {
 	return h(2), h(1)
 }
 
-// Every message key encrypts exactly one message, so a constant nonce is safe.
-var nonce = make([]byte, chacha20poly1305.NonceSize)
+// seal encrypts with XChaCha20-Poly1305 under a random nonce, prepended to the ciphertext. Each
+// message key should encrypt one message only; the random nonce keeps confidentiality and
+// integrity even when one is reused anyway, e.g. after restoring an old backup of the state.
+func seal(mk, plaintext, ad []byte) []byte {
+	nonce := make([]byte, chacha20poly1305.NonceSizeX)
+	rand.Read(nonce)
+	a, _ := chacha20poly1305.NewX(mk) // keys are always 32 bytes
+	return a.Seal(nonce, nonce, plaintext, ad)
+}
 
-func aead(key []byte) cipher.AEAD {
-	a, _ := chacha20poly1305.New(key) // keys are always 32 bytes
-	return a
+func open(mk, ciphertext, ad []byte) ([]byte, error) {
+	if len(ciphertext) < chacha20poly1305.NonceSizeX {
+		return nil, errors.New("ratchet: message too short")
+	}
+	a, _ := chacha20poly1305.NewX(mk)
+	return a.Open(nil, ciphertext[:chacha20poly1305.NonceSizeX], ciphertext[chacha20poly1305.NonceSizeX:], ad)
 }
