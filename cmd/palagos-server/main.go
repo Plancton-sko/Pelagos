@@ -22,6 +22,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if r.Key = []byte(os.Getenv("PALAGOS_RELAY_KEY")); len(r.Key) == 0 {
+		log.Print("open relay: anyone may log in. Set PALAGOS_RELAY_KEY to admit only clients that know it.")
+	}
 	l, err := net.Listen("tcp", *addr)
 	if err != nil {
 		log.Fatal(err)

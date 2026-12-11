@@ -4,6 +4,7 @@ package tests
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -227,6 +228,10 @@ func TestAPIConversation(t *testing.T) {
 		t.Fatalf("add contact: %d", s)
 	}
 	call(apiB, "tb", "POST", "/api/contacts", `{"name":"Alice","code":"`+meA.Code+`"}`, nil)
+	var empty json.RawMessage
+	if call(apiB, "tb", "GET", "/api/contacts/"+meA.Fingerprint+"/messages", "", &empty); string(empty) != "[]" {
+		t.Fatalf("a conversation without messages is %q, want []", empty)
+	}
 	if s := call(apiA, "ta", "POST", "/api/contacts/"+meB.Fingerprint+"/messages", `{"text":"via API"}`, nil); s != 200 {
 		t.Fatalf("send: %d", s)
 	}
@@ -253,6 +258,79 @@ func TestAPIConversation(t *testing.T) {
 	} {
 		if s := call(apiA, "ta", bad.method, bad.path, bad.body, nil); s != 400 {
 			t.Errorf("%s %s %s: status %d, want 400", bad.method, bad.path, bad.body, s)
+		}
+	}
+}
+
+// A private relay refuses clients without its key; the relay chosen in the app is saved.
+func TestRelayKeyAndSettings(t *testing.T) {
+	r, _ := relay.New("")
+	r.Key = []byte("secret")
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go r.Serve(l)
+
+	dir := t.TempDir()
+	n := open(t, dir, "me", "")
+	stop := run(n)
+	eventually(t, "direct mode to listen", func() bool { return n.Status() == client.Status{Mode: "direct", Online: true} })
+	if err := n.SetRelay("no port", ""); err == nil {
+		t.Fatal("bad relay address accepted")
+	}
+	n.SetRelay(l.Addr().String(), "wrong")
+	eventually(t, "a wrong key to be reported", func() bool { return strings.Contains(n.Status().Error, "relay key") })
+	n.SetRelay(l.Addr().String(), "secret")
+	eventually(t, "login", func() bool { s := n.Status(); return s.Online && s.Error == "" && s.Mode == "relay" })
+	stop()
+
+	if s := open(t, dir, "me", "").Status(); s.Relay != l.Addr().String() {
+		t.Fatalf("relay not saved: %+v", s)
+	}
+}
+
+// An encrypted profile without its passphrase is unlocked from the UI.
+func TestLockedProfileUnlocks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "p.json")
+	n, err := client.Open(client.Config{State: path, Passphrase: "pw"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Close()
+	if _, err := client.Open(client.Config{State: path}); !errors.Is(err, client.ErrPassphrase) {
+		t.Fatalf("opening without the passphrase: %v", err)
+	}
+	srv := httptest.NewServer(client.Locked("tok", func(pass string) (http.Handler, error) {
+		n, err := client.Open(client.Config{State: path, Passphrase: pass})
+		if err != nil {
+			return nil, err
+		}
+		t.Cleanup(func() { n.Close() })
+		return n.Handler("tok"), nil
+	}))
+	defer srv.Close()
+	for _, step := range []struct {
+		method, path, token, body string
+		want                      int
+	}{
+		{"GET", "/", "", "", 200},
+		{"GET", "/api/me", "tok", "", 423},
+		{"POST", "/api/unlock", "", `{"passphrase":"pw"}`, 401},
+		{"POST", "/api/unlock", "tok", `{"passphrase":"wrong"}`, 403},
+		{"POST", "/api/unlock", "tok", `{"passphrase":"pw"}`, 200},
+		{"GET", "/api/me", "tok", "", 200},
+	} {
+		req, _ := http.NewRequest(step.method, srv.URL+step.path, strings.NewReader(step.body))
+		req.Header.Set("Authorization", "Bearer "+step.token)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != step.want {
+			t.Fatalf("%s %s: %d, want %d", step.method, step.path, res.StatusCode, step.want)
 		}
 	}
 }

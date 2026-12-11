@@ -4,7 +4,11 @@ services:
     restart: unless-stopped
     volumes:
       - tor_data:/var/lib/tor        # onion service key: keeps the .onion address stable
-      - palagos_data:/var/lib/palagos # queued packets survive restarts
+      - palagos_data:/var/lib/palagos # queued packets and the relay's access key
+    # The relay admits only clients that know its access key, generated on first start and shown in
+    # the logs. To choose it, or to run an open relay, uncomment:
+    # environment:
+    #   PALAGOS_RELAY_KEY: ""
     # Reachable through its .onion address only. To also serve clients on your LAN
     # (without Tor's anonymity), publish the port:
     # ports:

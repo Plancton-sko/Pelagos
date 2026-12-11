@@ -10,10 +10,19 @@ Palagos is an end-to-end encrypted messenger and reusable engine, written in Go.
   - *Relay*: a zero-trust store-and-forward server (`.onion`, 72-hour mailbox, delivery acknowledgments), so contacts never need to be online at the same time.
   - *Direct*: each client publishes its own onion service and peers connect to each other, with no server at all.
 - **Verification in person, without a camera.** Contacts exchange a contact code over any channel, then compare a 60-digit safety number.
-- **One engine, every front end.** The CLI, the embedded web UI, an HTTP API with a token for native apps, and a C library (`libpalagos`) for Flutter, Swift, Kotlin or C++.
+- **One engine, every front end.** A desktop app (`palagos-gui`), the CLI, the web UI, an HTTP API with a token for native apps, and a C library (`libpalagos`) for Flutter, Swift, Kotlin or C++.
 - **State encrypted at rest** (Argon2id + XChaCha20-Poly1305) when a passphrase is set.
 
-## Quick start
+## Desktop app
+
+```bash
+go build -o bin/palagos-gui ./cmd/palagos-gui   # Linux: needs GTK 3 and WebKitGTK 4.1 (webkit2gtk-4.1)
+bin/palagos-gui
+```
+
+A window with your conversations: add contacts, compare safety numbers, and choose the relay (address and access key) under **Conexão**; the choice is saved in the profile. An encrypted profile asks for its passphrase in the window. The web view keeps nothing on disk. On Windows and macOS the same app opens in the default browser for now. It takes the same flags as `palagos`.
+
+## Quick start (command line)
 
 Requirements: Go 1.25+, and Tor running locally (SOCKS on `127.0.0.1:9050`; direct mode also needs `ControlPort 9051`).
 
@@ -22,6 +31,7 @@ go build -o bin/palagos ./cmd/palagos
 go build -o bin/palagos-server ./cmd/palagos-server
 
 export PALAGOS_RELAY=xxxxxxxx.onion:9090   # your relay (see below)
+export PALAGOS_RELAY_KEY='…'               # the relay's access key, from its logs
 export PALAGOS_PASSPHRASE='…'              # optional: encrypts ~/.palagos/default.json
 
 bin/palagos id                     # your contact code: send it to your contact
@@ -39,7 +49,9 @@ Without `PALAGOS_RELAY`/`-relay`, the client runs in **direct mode**. It publish
 `docker-compose.yml` runs the relay behind its own Tor. The onion service key and the queued packets live in volumes, so the address and the mailbox survive redeploys.
 
 1. In Coolify: **New Resource → Public Repository** with this repository, build pack **Docker Compose**, then **Deploy**.
-2. In the logs: `Relay address: xxxxxxxx.onion:9090`. Give that address to your users as `-relay` / `PALAGOS_RELAY`.
+2. In the logs: `Relay address: xxxxxxxx.onion:9090` and `Relay key: …`. Give both to your users (in the app under **Conexão**, or as `PALAGOS_RELAY` and `PALAGOS_RELAY_KEY`).
+
+The key is generated on first start and kept in the data volume; only clients that know it can log in. Set `PALAGOS_RELAY_KEY` in the compose file to choose it, or to `""` for an open relay. Each user's mailbox accepts packets only from their contacts.
 
 The relay never sees keys or plaintext; [threat-model.md](docs/threat-model.md) lists the metadata it does see.
 
@@ -53,8 +65,9 @@ go build -buildmode=c-shared -o libpalagos.so ./pkg/bridge   # .dll / .dylib / A
 
 | Request | Body → Response |
 |---|---|
-| `GET /api/me` | → `{code, fingerprint}` |
-| `GET /api/contacts` | → `[{fingerprint, name, address, safety_number, secure, last}]` |
+| `GET /api/me` | → `{code, fingerprint, status: {mode, relay, online, error}}` |
+| `POST /api/settings` | `{relay, relay_key}`: relay `""` for direct mode; `relay_key` null keeps the current key |
+| `GET /api/contacts` | → `[{fingerprint, name, address, safety_number, secure, received, last}]` |
 | `POST /api/contacts` | `{name, code}` → contact |
 | `GET /api/contacts/{fp}/messages` | → `[{out, text, at, sent}]` |
 | `POST /api/contacts/{fp}/messages` | `{text}` |
@@ -63,6 +76,7 @@ go build -buildmode=c-shared -o libpalagos.so ./pkg/bridge   # .dll / .dylib / A
 
 ```text
 cmd/palagos/          CLI: id, add, contacts, chat, serve
+cmd/palagos-gui/      desktop app: the web UI in a native window
 cmd/palagos-server/   relay server
 pkg/crypto/           Double Ratchet
 pkg/identity/         fingerprints, contact codes, safety numbers
@@ -74,6 +88,7 @@ pkg/bridge/           C library for native apps
 internal/fsutil/      durable atomic writes, profile lock
 tests/                end-to-end tests: real relay, real clients
 scripts/check.sh      full verification sequence (see Tests)
+scripts/ui_test.mjs   drives the web UI in headless Firefox
 docs/                 architecture, protocol, cryptography, math, threat model, ADRs
 ```
 
@@ -91,17 +106,18 @@ go test -race ./...                     # Go tests only
 | Stage | What it proves |
 |---|---|
 | 1. Static | `gofmt`, `go vet`, `go mod verify` |
-| 2. Go tests (`-race`) | Ratchet: either side sends first, out-of-order, forgery/replay leave the state intact, persistence. Handshake forgeries rejected. Engine: retransmitted Init, crossed handshakes, peer reinstall, no key reuse after a crash, strangers dropped. Relay: at-least-once delivery, restart, limits, spoofed senders and logins. End to end: clients never online together, direct mode, encrypted state, the whole API. |
+| 2. Go tests (`-race`) | Ratchet: either side sends first, out-of-order, forgery/replay leave the state intact, no forgery before the first message, persistence. Handshake forgeries rejected. Engine: retransmitted Init, crossed handshakes, peer reinstall, no key reuse after a crash, refused packets resent identical, offline retries, profile lock. Relay: receipts only once on disk, at-least-once delivery, restart, allow lists, quotas, spoofed senders, logins and access key. End to end: clients never online together, direct mode, encrypted state, unlocking from the UI, relay settings, the whole API. |
 | 3. Fuzzing | `Parse` and `Accept` never panic on arbitrary input |
-| 4. Builds | CLI and relay; cross-compiles for linux/arm64, android/arm64, windows/amd64 and darwin/arm64; `libpalagos.so` |
+| 4. Builds | CLI and relay; cross-compiles for linux/arm64, android/arm64, windows/amd64 and darwin/arm64; `libpalagos.so`; `palagos-gui` |
 | 5. CLI | `id`, `add`, `contacts`, `chat` between two profiles never online together, across a relay restart; encrypted state file |
-| 6. HTTP API | A profile in use is locked against a second process; token required, UI served with CSP, a conversation driven only through the API, matching safety numbers |
-| 7. C library | A C program loads `libpalagos.so`, `Palagos_Start` serves the API |
-| 8. Direct mode | Two clients converse with no relay |
-| 9. Real Tor | Relay behind an onion service, then direct mode between two onion services created through the control port (SAFECOOKIE authentication) |
-| 10. Docker | `docker build` |
+| 6. HTTP API | A profile in use is locked against a second process; token required, UI served with CSP, a conversation driven only through the API, matching safety numbers; a wrong relay key is reported |
+| 7. Web UI | Headless Firefox adds a contact, sends with Enter, sees replies and sent marks, shows hostile HTML as text, matching safety number, narrow layout |
+| 8. C library | A C program loads `libpalagos.so`, `Palagos_Start` serves the API |
+| 9. Direct mode | Two clients converse with no relay |
+| 10. Real Tor | Relay behind an onion service, then direct mode between two onion services created through the control port (SAFECOOKIE authentication) |
+| 11. Docker | `docker build` |
 
-Last full run (2026-12-10, after the security review in [ADR 0005](docs/decisions/0005-security-review.md), Tor 0.4.9.18): every stage passed except Docker, skipped because the daemon was not running.
+Last full run (2026-12-10, with receipts, allow lists and the desktop app of [ADR 0006](docs/decisions/0006-receipts-and-desktop-app.md), Tor 0.4.9.18): every stage passed except Docker, skipped because the daemon was not running. The desktop window was also checked by hand in WebKitGTK 2.54: conversation list and passphrase screen.
 
 ## Documentation
 

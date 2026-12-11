@@ -7,6 +7,7 @@
 #   FUZZTIME=1m scripts/check.sh     # longer fuzzing (default 10s)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export PALAGOS_RELAY_KEY=check-relay-key # every relay and client below uses it
 
 TMP=$(mktemp -d)
 PIDS=()
@@ -107,6 +108,15 @@ if command -v cc >/dev/null; then
 else
 	skip "libpalagos.so: no C compiler"
 fi
+for target in windows/amd64 darwin/arm64; do
+	GOOS=${target%/*} GOARCH=${target#*/} go build -o /dev/null ./cmd/palagos-gui
+done
+if pkg-config --exists gtk+-3.0 webkit2gtk-4.1 2>/dev/null; then
+	go build -o "$TMP/palagos-gui" ./cmd/palagos-gui
+	pass "palagos-gui (GTK/WebKitGTK window; browser fallback for windows/amd64, darwin/arm64)"
+else
+	skip "palagos-gui on Linux: needs gtk+-3.0 and webkit2gtk-4.1 development files"
+fi
 
 stage "5. CLI over a local relay"
 RELAY_PORT=$(free_port)
@@ -146,12 +156,25 @@ serve web2 -socks= -relay "127.0.0.1:$RELAY_PORT"
 "$TMP/palagos" -state "$TMP/web1.json" id >/dev/null 2>&1 && fail "a second process opened a profile in use"
 pass "a profile in use is locked against a second process"
 [[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT_web1/api/me") == 401 ]] || fail "API without token"
-curl -sf "http://127.0.0.1:$PORT_web1/" | grep -q '<title>Pelagos</title>' || fail "web UI"
+curl -sf "http://127.0.0.1:$PORT_web1/" | grep -q '<title>Palagos</title>' || fail "web UI"
 curl -sI "http://127.0.0.1:$PORT_web1/" | grep -qi 'content-security-policy' || fail "CSP header"
 conversation web1 web2 20
 pass "token required, UI served with CSP, conversation through the API"
+PALAGOS_RELAY_KEY=wrong serve web3 -socks= -relay "127.0.0.1:$RELAY_PORT"
+wait_for 20 "a wrong relay key to be reported" sh -c "curl -sf -H 'Authorization: Bearer $TOKEN_web3' http://127.0.0.1:$PORT_web3/api/me | grep -q 'wrong relay key'"
+pass "a relay with an access key refuses clients without it, and the API reports why"
 
-stage "7. C library (native apps)"
+stage "7. Web UI in a real browser"
+if command -v firefox >/dev/null && command -v node >/dev/null; then
+	serve ui1 -socks= -relay "127.0.0.1:$RELAY_PORT"
+	serve ui2 -socks= -relay "127.0.0.1:$RELAY_PORT"
+	node scripts/ui_test.mjs "http://127.0.0.1:$PORT_ui1/#token=$TOKEN_ui1" "http://127.0.0.1:$PORT_ui2" "$TOKEN_ui2" ||
+		fail "web UI in Firefox"
+else
+	skip "needs firefox and node"
+fi
+
+stage "8. C library (native apps)"
 if [[ -f $TMP/libpalagos.so ]]; then
 	cat >"$TMP/host.c" <<-'EOF'
 		#include <stdio.h>
@@ -179,13 +202,13 @@ else
 	skip "no libpalagos.so"
 fi
 
-stage "8. Direct peer-to-peer mode, local"
+stage "9. Direct peer-to-peer mode, local"
 serve direct1 -socks= -tor-control=
 serve direct2 -socks= -tor-control=
 conversation direct1 direct2 20
 pass "conversation without a relay"
 
-stage "9. Real Tor: onion relay and onion peers"
+stage "10. Real Tor: onion relay and onion peers"
 TOR=${TOR:-$(command -v tor || true)}
 if [[ -n $TOR ]]; then
 	SOCKS=$(free_port) CONTROL=$(free_port) TOR_RELAY_PORT=$(free_port)
@@ -220,7 +243,7 @@ else
 	skip "no tor binary (set TOR=/path/to/tor)"
 fi
 
-stage "10. Docker image"
+stage "11. Docker image"
 if docker info >/dev/null 2>&1; then
 	docker build -q -t palagos-relay-check . >/dev/null
 	pass "docker build"

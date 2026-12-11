@@ -3,73 +3,198 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pelagos</title>
+<meta name="color-scheme" content="dark light">
+<title>Palagos</title>
 <style>
-  :root { --bg:#0B0E14; --panel:#121824; --line:#1F293D; --accent:#2563EB; --glow:#60A5FA; --in:#1A2332; --out:#1E3A8A; --text:#F3F4F6; --muted:#9CA3AF; --ok:#10B981; --warn:#F59E0B; }
-  * { box-sizing:border-box; margin:0; padding:0; font-family:system-ui,sans-serif; }
-  body { background:var(--bg); color:var(--text); height:100vh; display:flex; overflow:hidden; }
-  aside { width:320px; background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; }
-  header { padding:16px 20px; border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; }
-  header h2 { flex:1; font-size:1.05rem; }
-  button { background:var(--accent); color:#fff; border:0; padding:8px 12px; border-radius:8px; cursor:pointer; font-weight:600; }
-  button.ghost { background:#374151; }
-  #contacts { flex:1; overflow-y:auto; }
-  .contact { padding:14px 20px; border-bottom:1px solid rgba(255,255,255,.03); cursor:pointer; }
-  .contact:hover, .contact.active { background:#192233; }
-  .contact small, .muted { color:var(--muted); font-size:.78rem; }
-  main { flex:1; display:flex; flex-direction:column; }
-  #msgs { flex:1; padding:24px; overflow-y:auto; display:flex; flex-direction:column; gap:10px; }
-  .msg { max-width:60%; padding:10px 14px; border-radius:14px; line-height:1.4; white-space:pre-wrap; word-break:break-word; background:var(--in); align-self:flex-start; }
-  .msg.out { background:var(--out); align-self:flex-end; }
-  .msg.pending { opacity:.6; }
-  form.send { padding:16px 24px; background:var(--panel); border-top:1px solid var(--line); display:flex; gap:12px; }
-  input, textarea { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 14px; color:#fff; width:100%; font-size:.95rem; }
-  .badge { font-size:.75rem; padding:3px 10px; border-radius:12px; border:1px solid; }
-  .badge.ok { color:var(--ok); } .badge.wait { color:var(--warn); }
-  dialog { margin:auto; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:16px; padding:24px; width:480px; }
-  dialog::backdrop { background:rgba(0,0,0,.7); }
-  dialog form { display:flex; flex-direction:column; gap:12px; }
-  .code { font-family:monospace; word-break:break-all; background:var(--bg); padding:12px; border-radius:8px; }
-  .sn { font-family:monospace; font-size:1.1rem; letter-spacing:1px; color:var(--glow); line-height:1.8; }
+:root {
+  --bg:#0f1115; --panel:#161a21; --elev:#1d222b; --line:#262c36; --text:#e8eaed; --muted:#8b93a1;
+  --accent:#4f7cff; --accent2:#7a5cff; --in:#222833; --in-line:transparent; --ok:#2fbf71; --warn:#f0a43a; --err:#ef5350;
+  --shadow:0 10px 40px rgba(0,0,0,.45); --radius:14px;
+}
+@media (prefers-color-scheme: light) {
+  :root { --bg:#f4f6fa; --panel:#fff; --elev:#eef1f6; --line:#e3e7ee; --text:#1b1f27; --muted:#667085; --in:#fff; --in-line:#e3e7ee; --shadow:0 10px 40px rgba(20,30,60,.18); }
+}
+* { box-sizing:border-box; margin:0; padding:0; }
+body { font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); height:100vh; display:grid; grid-template-columns:340px 1fr; overflow:hidden; }
+button { font:inherit; color:inherit; background:none; border:0; cursor:pointer; border-radius:10px; }
+button:focus-visible, input:focus-visible, textarea:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+.btn { background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#fff; padding:10px 16px; font-weight:600; }
+.btn:disabled { opacity:.5; cursor:default; }
+.btn.ghost { background:var(--elev); color:var(--text); }
+.icon { width:38px; height:38px; display:grid; place-items:center; color:var(--muted); font-size:18px; }
+.icon:hover { background:var(--elev); color:var(--text); }
+input, textarea { font:inherit; color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:10px 12px; width:100%; }
+textarea { resize:none; }
+.muted { color:var(--muted); font-size:13px; }
+a { color:var(--accent); }
+.mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+[hidden] { display:none !important; }
+
+aside { background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; min-width:0; }
+.brand { display:flex; align-items:center; gap:10px; padding:16px 14px 10px 18px; }
+.logo { width:30px; height:30px; border-radius:9px; background:linear-gradient(135deg,var(--accent),var(--accent2)); display:grid; place-items:center; color:#fff; font-weight:800; }
+.brand h1 { font-size:18px; flex:1; letter-spacing:.2px; }
+.status { margin:0 14px 10px; padding:8px 12px; border-radius:10px; background:var(--elev); font-size:13px; display:flex; gap:8px; align-items:center; cursor:pointer; }
+.status::before { content:""; width:8px; height:8px; border-radius:50%; background:var(--warn); flex:none; }
+.status.online::before { background:var(--ok); } .status.error::before { background:var(--err); }
+.status span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.search { margin:0 14px 8px; }
+#contacts { flex:1; overflow-y:auto; padding:4px 8px 12px; }
+.contact { display:flex; gap:12px; align-items:center; width:100%; padding:10px; text-align:left; }
+.contact:hover { background:var(--elev); }
+.contact.active { background:color-mix(in srgb,var(--accent) 18%,transparent); }
+.contact .meta { flex:1; min-width:0; }
+.contact .row { display:flex; gap:8px; align-items:baseline; }
+.contact .name { flex:1; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.contact .preview { color:var(--muted); font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+.unread { background:var(--accent); color:#fff; font-size:11px; font-weight:700; border-radius:10px; padding:1px 7px; }
+.avatar { width:42px; height:42px; border-radius:50%; display:grid; place-items:center; font-weight:700; color:#fff; flex:none; }
+
+main { display:flex; flex-direction:column; min-width:0; }
+.chathead { display:flex; align-items:center; gap:12px; padding:12px 18px; border-bottom:1px solid var(--line); background:var(--panel); min-height:65px; }
+.chathead .meta { flex:1; min-width:0; }
+.chathead h2 { font-size:16px; }
+.pill { font-size:12px; padding:5px 10px; border-radius:20px; border:1px solid var(--line); color:var(--muted); }
+.pill.ok { color:var(--ok); border-color:color-mix(in srgb,var(--ok) 40%,transparent); }
+#back { display:none; }
+#msgs { flex:1; overflow-y:auto; padding:18px 8% 8px; display:flex; flex-direction:column; gap:3px; }
+.day { align-self:center; margin:14px 0 8px; font-size:12px; color:var(--muted); background:var(--elev); padding:3px 12px; border-radius:20px; }
+.msg { max-width:min(70%,640px); padding:8px 12px 6px; border-radius:var(--radius); background:var(--in); border:1px solid var(--in-line); align-self:flex-start; white-space:pre-wrap; overflow-wrap:anywhere; }
+.msg.out { align-self:flex-end; background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#fff; border:0; }
+.msg .time { display:block; text-align:right; font-size:11px; opacity:.7; margin-top:2px; }
+.msg.pending { opacity:.75; }
+.composer { display:flex; gap:10px; align-items:flex-end; padding:12px 8% 16px; }
+.composer textarea { max-height:180px; border-radius:20px; padding:11px 16px; background:var(--panel); }
+.composer .btn { border-radius:50%; width:44px; height:44px; padding:0; font-size:18px; flex:none; }
+.count { font-size:11px; color:var(--warn); align-self:center; }
+.empty { margin:auto; text-align:center; max-width:440px; padding:24px; display:flex; flex-direction:column; gap:14px; align-items:center; }
+.empty h2 { font-size:22px; }
+.steps { text-align:left; display:flex; flex-direction:column; gap:10px; margin-top:4px; }
+.steps div { display:flex; gap:12px; align-items:flex-start; }
+.steps b { width:26px; height:26px; flex:none; border-radius:50%; background:var(--elev); display:grid; place-items:center; font-size:13px; }
+
+dialog { margin:auto; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:18px; padding:22px; width:min(480px,92vw); box-shadow:var(--shadow); }
+dialog::backdrop { background:rgba(5,8,15,.6); backdrop-filter:blur(2px); }
+dialog form, .stack { display:flex; flex-direction:column; gap:12px; }
+dialog h3 { font-size:18px; }
+.actions { display:flex; gap:10px; justify-content:flex-end; margin-top:4px; }
+.code { background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:12px; word-break:break-all; font-size:13px; user-select:all; }
+.sn { display:grid; grid-template-columns:repeat(4,1fr); gap:8px 14px; font-size:19px; letter-spacing:1px; text-align:center; padding:14px; background:var(--bg); border-radius:12px; }
+.error { color:var(--err); font-size:13px; }
+.seg { display:flex; background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:3px; }
+.seg label { flex:1; text-align:center; padding:7px; border-radius:8px; cursor:pointer; font-size:14px; }
+.seg input { display:none; }
+.seg label:has(input:checked) { background:var(--elev); font-weight:600; }
+label.field { display:flex; flex-direction:column; gap:6px; font-size:13px; color:var(--muted); }
+#lock { position:fixed; inset:0; background:var(--bg); display:grid; place-items:center; z-index:5; }
+#lock .stack { width:min(380px,90vw); text-align:center; }
+.toast { position:fixed; bottom:90px; left:50%; transform:translateX(-50%); background:var(--elev); border:1px solid var(--line); padding:10px 16px; border-radius:10px; box-shadow:var(--shadow); font-size:14px; z-index:9; }
+
+@media (max-width: 760px) {
+  body { grid-template-columns:1fr; }
+  body.chatting aside, body:not(.chatting) main { display:none; }
+  #back { display:grid; }
+  #msgs, .composer { padding-left:12px; padding-right:12px; }
+  .msg { max-width:85%; }
+}
 </style>
 </head>
 <body>
 <aside>
-  <header><h2>Pelagos</h2><button class="ghost" id="meBtn">Meu código</button><button id="addBtn">+</button></header>
+  <div class="brand">
+    <div class="logo">P</div><h1>Palagos</h1>
+    <button class="icon" id="meBtn" title="Meu código" aria-label="Meu código"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2"/><path d="M6 16c.6-1.5 1.7-2 3-2s2.4.5 3 2M15 10h3M15 14h3"/></svg></button>
+    <button class="icon" id="settingsBtn" title="Conexão" aria-label="Conexão"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+    <button class="icon" id="addBtn" title="Adicionar contato" aria-label="Adicionar contato"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="8" r="4"/><path d="M3 21c0-4 3-6 7-6s7 2 7 6M19 8v6M16 11h6"/></svg></button>
+  </div>
+  <div class="status" id="status" title="Conexão"><span>Conectando…</span></div>
+  <div class="search"><input id="search" placeholder="Buscar contato" aria-label="Buscar contato"></div>
   <div id="contacts"></div>
 </aside>
+
 <main>
-  <header><div style="flex:1"><h3 id="title">Selecione uma conversa</h3><span class="muted" id="sub"></span></div><span id="badge"></span></header>
-  <div id="msgs"></div>
-  <form class="send" id="sendForm" hidden><input id="text" placeholder="Mensagem (criptografada ponta a ponta)" autocomplete="off"><button>Enviar</button></form>
+  <div class="empty" id="welcome">
+    <div class="logo" style="width:56px;height:56px;font-size:26px;border-radius:16px">P</div>
+    <h2>Conversas privadas, sem servidor que leia</h2>
+    <p class="muted">Tudo é cifrado ponta a ponta no seu aparelho e trafega pelo Tor.</p>
+    <div class="steps">
+      <div><b>1</b><span>Envie <a href="#" id="shareLink">seu código de contato</a> para a pessoa.</span></div>
+      <div><b>2</b><span>Adicione o código dela em “Adicionar contato”.</span></div>
+      <div><b>3</b><span>Comparem o número de segurança, pessoalmente ou por um canal confiável.</span></div>
+    </div>
+  </div>
+  <div class="chathead" id="chathead" hidden>
+    <button class="icon" id="back" aria-label="Voltar">←</button>
+    <div class="avatar" id="chatAvatar"></div>
+    <div class="meta"><h2 id="chatName"></h2><div class="muted mono" id="chatFp"></div></div>
+    <button class="pill" id="chatPill"></button>
+  </div>
+  <div id="msgs" hidden></div>
+  <form class="composer" id="composer" hidden>
+    <textarea id="text" rows="1" placeholder="Mensagem" aria-label="Mensagem"></textarea>
+    <span class="count" id="count"></span>
+    <button class="btn" title="Enviar (Enter)" aria-label="Enviar">➤</button>
+  </form>
 </main>
 
 <dialog id="meDlg"><form method="dialog">
   <h3>Seu código de contato</h3>
-  <p class="muted">Entregue este código a quem vai falar com você. Ele contém só sua chave pública.</p>
-  <div class="code" id="myCode"></div>
-  <button type="button" id="copyBtn">Copiar</button><button class="ghost">Fechar</button>
+  <p class="muted">Envie este código a quem vai falar com você. Ele contém só sua chave pública; o número de segurança é que prova que ninguém o trocou no caminho.</p>
+  <div class="code mono" id="myCode"></div>
+  <p class="muted">Impressão digital: <span class="mono" id="myFp"></span></p>
+  <div class="actions"><button type="button" class="btn ghost" id="copyBtn">Copiar</button><button class="btn">Fechar</button></div>
 </form></dialog>
 
 <dialog id="addDlg"><form id="addForm">
   <h3>Adicionar contato</h3>
-  <input id="cname" placeholder="Nome" required>
-  <textarea id="code" rows="3" placeholder="Código de contato" required></textarea>
-  <button>Salvar</button><button type="button" class="ghost" onclick="addDlg.close()">Cancelar</button>
+  <label class="field">Nome<input id="cname" required maxlength="80" autocomplete="off"></label>
+  <label class="field">Código de contato<textarea id="ccode" rows="3" required class="mono" spellcheck="false"></textarea></label>
+  <div class="error" id="addErr"></div>
+  <div class="actions"><button type="button" class="btn ghost" data-close>Cancelar</button><button class="btn">Adicionar</button></div>
 </form></dialog>
 
 <dialog id="verifyDlg"><form method="dialog">
-  <h3>Verificar contato</h3>
-  <p class="muted">Compare este número com o que aparece no aparelho do contato, pessoalmente. Se for igual, ninguém trocou as chaves no caminho.</p>
-  <div class="sn" id="sn"></div>
-  <button>Fechar</button>
+  <h3>Número de segurança</h3>
+  <p class="muted">Compare com o número que aparece para <b id="verifyName"></b>, pessoalmente ou numa chamada em que reconheçam a voz um do outro. Se for igual, a conversa não tem intermediário.</p>
+  <div class="sn mono" id="sn"></div>
+  <div class="actions"><button class="btn">Fechar</button></div>
 </form></dialog>
 
+<dialog id="setDlg"><form id="setForm">
+  <h3>Conexão</h3>
+  <div class="seg">
+    <label><input type="radio" name="mode" value="relay"> Relay</label>
+    <label><input type="radio" name="mode" value="direct"> Direto (P2P)</label>
+  </div>
+  <p class="muted" id="modeHelp"></p>
+  <div class="stack" id="relayFields">
+    <label class="field">Endereço do relay<input id="relayAddr" class="mono" placeholder="xxxxxxxx.onion:9090" spellcheck="false"></label>
+    <label class="field">Chave do relay<input id="relayKey" type="password" class="mono" placeholder="deixe em branco para manter a atual" autocomplete="off"></label>
+  </div>
+  <p class="muted" id="setStatus"></p>
+  <div class="error" id="setErr"></div>
+  <div class="actions"><button type="button" class="btn ghost" data-close>Cancelar</button><button class="btn">Salvar</button></div>
+</form></dialog>
+
+<div id="lock" hidden><form class="stack" id="lockForm">
+  <div class="logo" style="width:56px;height:56px;font-size:26px;border-radius:16px;margin:auto">P</div>
+  <h2>Perfil protegido</h2>
+  <p class="muted">Digite a senha que cifra este perfil.</p>
+  <input id="pass" type="password" autocomplete="current-password" aria-label="Senha">
+  <div class="error" id="lockErr"></div>
+  <button class="btn" id="lockBtn">Desbloquear</button>
+</form></div>
+
 <script>
+'use strict';
+const $ = id => document.getElementById(id);
 const token = location.hash.slice(1).replace(/^token=/, '') || sessionStorage.token || '';
 sessionStorage.token = token;
 history.replaceState(null, '', location.pathname);
-let current = null, contacts = [];
+
+const MAX = 32 << 10;
+let me = null, contacts = [], current = null, messages = [], shown = '';
+const seen = JSON.parse(localStorage.seen || '{}'), drafts = {};
 
 async function api(path, body) {
   const res = await fetch('/api/' + path, {
@@ -77,53 +202,236 @@ async function api(path, body) {
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
     body: body && JSON.stringify(body),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw Object.assign(new Error((await res.text()).trim()), { status: res.status });
   return res.json();
 }
 
-function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text) e.textContent = text; return e; }
+function h(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) k === 'class' ? e.className = v : k.startsWith('on') ? e[k] = v : e.setAttribute(k, v);
+  e.append(...kids.filter(k => k != null && k !== false));
+  return e;
+}
 
-async function refresh() {
-  contacts = await api('contacts');
-  const list = document.getElementById('contacts');
-  list.replaceChildren(...contacts.map(c => {
-    const d = el('div', 'contact' + (c.fingerprint === current ? ' active' : ''));
-    d.append(el('div', '', c.name), el('small', '', c.last ? c.last.text : c.fingerprint.slice(0, 16) + '…'));
-    d.onclick = () => { current = c.fingerprint; refresh(); };
-    return d;
+function toast(text) {
+  const t = h('div', { class: 'toast', role: 'status' }, text);
+  document.body.append(t);
+  setTimeout(() => t.remove(), 2500);
+}
+
+function avatar(c, el = h('div')) {
+  const hue = parseInt(c.fingerprint.slice(0, 4), 16) % 360;
+  el.className = 'avatar';
+  el.style.background = `linear-gradient(135deg, hsl(${hue} 60% 50%), hsl(${(hue + 40) % 360} 60% 42%))`;
+  el.textContent = [...c.name.trim()][0]?.toUpperCase() || '?';
+  return el;
+}
+
+const time = d => new Date(d).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+function day(d) {
+  const t = new Date(d), today = new Date(), y = new Date(); y.setDate(today.getDate() - 1);
+  if (t.toDateString() === today.toDateString()) return 'Hoje';
+  if (t.toDateString() === y.toDateString()) return 'Ontem';
+  return t.toLocaleDateString('pt-BR', { day: 'numeric', month: 'long', year: t.getFullYear() === today.getFullYear() ? undefined : 'numeric' });
+}
+function renderStatus() {
+  const s = me.status, el = $('status');
+  el.className = 'status' + (s.error ? ' error' : s.online ? ' online' : '');
+  el.firstChild.textContent = s.error ? s.error
+    : s.mode === 'relay' ? (s.online ? 'Conectado ao relay' : 'Conectando ao relay…')
+    : (s.online ? 'Modo direto: acessível' : 'Modo direto: publicando endereço…');
+  el.title = s.mode === 'relay' ? 'Relay ' + s.relay : 'Modo direto';
+}
+
+function renderContacts() {
+  const q = $('search').value.trim().toLowerCase();
+  const list = contacts.filter(c => c.name.toLowerCase().includes(q))
+    .sort((a, b) => (b.last ? Date.parse(b.last.at) : 0) - (a.last ? Date.parse(a.last.at) : 0) || a.name.localeCompare(b.name));
+  $('contacts').replaceChildren(...list.map(c => {
+    const n = unread(c);
+    const preview = c.last ? (c.last.out ? 'Você: ' : '') + c.last.text : c.secure ? 'Sessão segura' : 'Sem mensagens';
+    return h('button', { class: 'contact' + (c.fingerprint === current ? ' active' : ''), onclick: () => open(c.fingerprint) },
+      avatar(c),
+      h('div', { class: 'meta' },
+        h('div', { class: 'row' }, h('span', { class: 'name' }, c.name), c.last && h('span', { class: 'muted' }, time(c.last.at))),
+        h('div', { class: 'row' }, h('span', { class: 'preview' }, preview), n > 0 && h('span', { class: 'unread' }, String(n)))));
   }));
+  if (!contacts.length) $('contacts').append(h('p', { class: 'muted', style: 'padding:16px' }, 'Nenhum contato ainda.'));
+  const total = contacts.reduce((n, c) => n + Math.max(0, unread(c)), 0);
+  document.title = total ? `(${total}) Palagos` : 'Palagos';
+}
+
+function renderChat() {
   const c = contacts.find(c => c.fingerprint === current);
+  for (const id of ['chathead', 'msgs', 'composer']) $(id).hidden = !c;
+  $('welcome').hidden = !!c;
+  document.body.classList.toggle('chatting', !!c);
   if (!c) return;
-  title.textContent = c.name;
-  sub.textContent = c.fingerprint.slice(0, 32) + '…';
-  badge.className = 'badge ' + (c.secure ? 'ok' : 'wait');
-  badge.textContent = c.secure ? 'Sessão segura · verificar' : 'Aguardando handshake';
-  badge.onclick = () => { sn.textContent = c.safety_number; verifyDlg.showModal(); };
-  sendForm.hidden = false;
-  const box = document.getElementById('msgs'), atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 8;
-  const list2 = await api('contacts/' + current + '/messages');
-  box.replaceChildren(...list2.map(m => el('div', 'msg' + (m.out ? ' out' : '') + (m.out && !m.sent ? ' pending' : ''), m.text)));
+  avatar(c, $('chatAvatar'));
+  $('chatName').textContent = c.name;
+  $('chatFp').textContent = c.fingerprint.slice(0, 16).match(/.{4}/g).join(' ');
+  $('chatPill').className = 'pill' + (c.secure ? ' ok' : '');
+  $('chatPill').textContent = c.secure ? '🔒 Verificar' : 'Estabelecendo sessão…';
+
+  const key = current + JSON.stringify(messages);
+  if (key === shown) return;
+  const box = $('msgs'), atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 40 || !shown.startsWith(current);
+  shown = key;
+  const out = [];
+  let lastDay = '';
+  for (const m of messages) {
+    if (day(m.at) !== lastDay) out.push(h('div', { class: 'day' }, lastDay = day(m.at)));
+    const status = m.out ? (m.sent ? ' ✓' : ' 🕓') : '';
+    out.push(h('div', { class: 'msg' + (m.out ? ' out' : '') + (m.out && !m.sent ? ' pending' : ''), title: m.out && !m.sent ? 'Aguardando envio' : '' },
+      m.text, h('span', { class: 'time' }, time(m.at) + status)));
+  }
+  if (!messages.length) out.push(h('div', { class: 'empty muted' }, c.secure
+    ? 'Nenhuma mensagem ainda.'
+    : 'A primeira mensagem inicia a sessão cifrada. Ela fica guardada até a outra pessoa estar acessível.'));
+  box.replaceChildren(...out);
   if (atBottom) box.scrollTop = box.scrollHeight;
 }
 
-sendForm.onsubmit = async e => {
-  e.preventDefault();
-  if (!text.value.trim()) return;
-  await api('contacts/' + current + '/messages', { text: text.value });
-  text.value = '';
-  refresh();
-};
-addForm.onsubmit = async e => {
-  e.preventDefault();
-  try { const c = await api('contacts', { name: cname.value, code: code.value }); current = c.fingerprint; addDlg.close(); addForm.reset(); refresh(); }
-  catch (err) { alert(err.message); }
-};
-addBtn.onclick = () => addDlg.showModal();
-meBtn.onclick = async () => { myCode.textContent = (await api('me')).code; meDlg.showModal(); };
-copyBtn.onclick = () => navigator.clipboard.writeText(myCode.textContent);
+const unread = c => c.fingerprint === current && !document.hidden ? 0 : c.received - (seen[c.fingerprint] ?? c.received);
+let before = null; // received counts at the previous refresh
 
-refresh().catch(err => { document.body.textContent = 'Acesso negado: abra o endereço com o token mostrado pelo palagos serve. ' + err.message; });
-setInterval(() => refresh().catch(() => {}), 2000);
+async function refresh() {
+  [me, contacts] = await Promise.all([api('me'), api('contacts')]);
+  if (current) messages = await api('contacts/' + current + '/messages');
+  for (const c of contacts) {
+    seen[c.fingerprint] ??= c.received; // first sight: what exists is not news
+    if (c.fingerprint === current && !document.hidden) seen[current] = c.received;
+    if (before && c.received > (before[c.fingerprint] ?? 0) && (document.hidden || c.fingerprint !== current) && window.Notification?.permission === 'granted')
+      new Notification(c.name, { body: c.last.text.slice(0, 140), tag: c.fingerprint });
+  }
+  before = Object.fromEntries(contacts.map(c => [c.fingerprint, c.received]));
+  localStorage.seen = JSON.stringify(seen);
+  renderStatus();
+  renderContacts();
+  renderChat();
+}
+
+async function open(fp) {
+  if (current) drafts[current] = $('text').value;
+  current = fp;
+  $('text').value = drafts[fp] || '';
+  grow();
+  await refresh();
+  $('text').focus();
+}
+
+function grow() {
+  const t = $('text');
+  t.style.height = 'auto';
+  t.style.height = t.scrollHeight + 2 + 'px';
+  const n = new TextEncoder().encode(t.value).length;
+  $('count').textContent = n > MAX - 2000 ? `${n}/${MAX}` : '';
+}
+
+$('text').oninput = grow;
+$('text').onkeydown = e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('composer').requestSubmit(); }
+};
+$('composer').onsubmit = async e => {
+  e.preventDefault();
+  const text = $('text').value;
+  if (!text.trim()) return;
+  try {
+    await api('contacts/' + current + '/messages', { text });
+    $('text').value = drafts[current] = '';
+    grow();
+    await refresh();
+  } catch (err) { toast(err.message); }
+  if (window.Notification?.permission === 'default') Notification.requestPermission();
+};
+$('back').onclick = () => { drafts[current] = $('text').value; current = null; renderContacts(); renderChat(); };
+$('search').oninput = renderContacts;
+$('chatPill').onclick = () => {
+  const c = contacts.find(c => c.fingerprint === current);
+  if (!c?.secure) return toast('A sessão começa quando a outra pessoa responder.');
+  $('verifyName').textContent = c.name;
+  $('sn').replaceChildren(...c.safety_number.split(/\s+/).map(g => h('span', {}, g)));
+  $('verifyDlg').showModal();
+};
+
+async function showMe() {
+  $('myCode').textContent = me.code;
+  $('myFp').textContent = me.fingerprint.slice(0, 32).match(/.{4}/g).join(' ') + '…';
+  $('meDlg').showModal();
+}
+$('meBtn').onclick = showMe;
+$('shareLink').onclick = e => { e.preventDefault(); showMe(); };
+$('copyBtn').onclick = async () => {
+  try { await navigator.clipboard.writeText(me.code); toast('Código copiado'); }
+  catch { getSelection().selectAllChildren($('myCode')); toast('Selecionado: copie com Ctrl+C'); }
+};
+
+$('addBtn').onclick = () => { $('addErr').textContent = ''; $('addDlg').showModal(); $('cname').focus(); };
+$('addForm').onsubmit = async e => {
+  e.preventDefault();
+  try {
+    const c = await api('contacts', { name: $('cname').value, code: $('ccode').value });
+    $('addDlg').close();
+    $('addForm').reset();
+    await open(c.fingerprint);
+    toast('Contato adicionado. Comparem o número de segurança.');
+  } catch (err) { $('addErr').textContent = err.message; }
+};
+
+function modeChanged() {
+  const relay = document.querySelector('input[name=mode]:checked').value === 'relay';
+  $('relayFields').hidden = !relay;
+  $('modeHelp').textContent = relay
+    ? 'As mensagens esperam num relay .onion até o contato ficar online. Vocês não precisam estar conectados ao mesmo tempo.'
+    : 'Sem servidor: o Palagos publica um serviço .onion pelo Tor deste computador (porta de controle 9051) e se conecta direto ao contato. Os dois precisam estar online.';
+}
+for (const r of document.querySelectorAll('input[name=mode]')) r.onchange = modeChanged;
+$('settingsBtn').onclick = $('status').onclick = () => {
+  const s = me.status;
+  document.querySelector(`input[name=mode][value=${s.mode}]`).checked = true;
+  $('relayAddr').value = s.relay || '';
+  $('relayKey').value = '';
+  $('setErr').textContent = '';
+  $('setStatus').textContent = s.error ? 'Problema atual: ' + s.error : '';
+  modeChanged();
+  $('setDlg').showModal();
+};
+$('setForm').onsubmit = async e => {
+  e.preventDefault();
+  const relay = document.querySelector('input[name=mode]:checked').value === 'relay';
+  if (relay && !$('relayAddr').value.trim()) return $('setErr').textContent = 'Informe o endereço do relay.';
+  try {
+    await api('settings', { relay: relay ? $('relayAddr').value.trim() : '', relay_key: $('relayKey').value || null });
+    $('setDlg').close();
+    toast('Reconectando…');
+    refresh();
+  } catch (err) { $('setErr').textContent = err.message; }
+};
+for (const b of document.querySelectorAll('[data-close]')) b.onclick = () => b.closest('dialog').close();
+
+$('lockForm').onsubmit = async e => {
+  e.preventDefault();
+  $('lockBtn').disabled = true;
+  $('lockErr').textContent = '';
+  try { await api('unlock', { passphrase: $('pass').value }); $('lock').hidden = true; start(); }
+  catch (err) { $('lockErr').textContent = 'Senha incorreta.'; }
+  $('lockBtn').disabled = false;
+};
+
+let timer;
+async function start() {
+  try { await refresh(); }
+  catch (err) {
+    if (err.status === 423) { $('lock').hidden = false; return $('pass').focus(); }
+    document.body.replaceChildren(h('div', { class: 'empty' }, h('h2', {}, 'Acesso negado'),
+      h('p', { class: 'muted' }, 'Abra o endereço completo mostrado pelo Palagos, com o token. ' + err.message)));
+    return;
+  }
+  clearInterval(timer);
+  timer = setInterval(() => refresh().catch(() => {}), 2000);
+}
+document.addEventListener('visibilitychange', () => document.hidden || refresh().catch(() => {}));
+start();
 </script>
 </body>
 </html>

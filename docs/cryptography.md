@@ -11,7 +11,7 @@ Palagos uses only standard constructions, through Go's standard library and `gol
 | Key evolution | Double Ratchet (Signal specification): HKDF-SHA256 root KDF, HMAC-SHA256 chain KDF | `pkg/crypto` |
 | Message encryption | XChaCha20-Poly1305, one key per message, random 24-byte nonce, packet prefix and ratchet header as associated data | `pkg/crypto` |
 | Replay protection | Message keys are used once and deleted; transactional decryption | `pkg/crypto` |
-| Relay login | Ed25519 signature over a fresh 32-byte challenge | `pkg/relay` |
+| Relay login | Ed25519 signature over a fresh 32-byte challenge and the relay's optional access key | `pkg/relay` |
 | State at rest | Argon2id → XChaCha20-Poly1305 (optional, `PALAGOS_PASSPHRASE`) | `pkg/client` |
 | API access | 128-bit random bearer token, constant-time comparison | `pkg/client` |
 

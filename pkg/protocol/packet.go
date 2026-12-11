@@ -17,6 +17,9 @@ const (
 	TypeInit byte = 1 // handshake start: ephemeral key signed by the sender's identity
 	TypeResp byte = 2 // handshake answer: ephemeral key signed together with the Init's key
 	TypeData byte = 3 // ratchet header + ciphertext
+	// TypeAllow, sent to the relay with To == From, lists the fingerprints (32 bytes each) that
+	// may queue packets for the sender: its contacts.
+	TypeAllow byte = 4
 )
 
 // PrefixSize is the clear-text prefix of every packet: version, type, epoch, sender, recipient.

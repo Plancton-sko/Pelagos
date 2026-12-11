@@ -16,6 +16,14 @@ import (
 // MaxFrame is the largest frame accepted, which bounds the memory a peer can make us allocate.
 const MaxFrame = 64 << 10
 
+// Frames other than packets. An empty frame is a keep-alive. Every packet is answered with a
+// one-byte receipt: Accepted once the receiver has stored it durably, or Refused when it will not
+// store it, in which case the sender keeps the packet and tries again later.
+var (
+	Accepted = []byte{1}
+	Refused  = []byte{2}
+)
+
 // Conn is a framed connection. Send is safe for concurrent use; Recv must be called from one
 // goroutine.
 type Conn struct {
@@ -55,10 +63,16 @@ func (c *Conn) Recv() ([]byte, error) {
 
 // Dial connects to addr ("host:port"). With a SOCKS5 address, typically Tor's 127.0.0.1:9050,
 // every connection goes through it, which is required for .onion hosts and hides our IP address.
-// With socks == "" it dials directly: for tests and trusted local networks only.
+// With socks == "" it dials directly, and only loopback or local-network IP addresses, so that a
+// contact code cannot make us reveal our IP address to an arbitrary server.
 func Dial(ctx context.Context, addr, socks string) (*Conn, error) {
 	var d proxy.ContextDialer = &net.Dialer{}
-	if socks != "" {
+	if socks == "" {
+		host, _, _ := net.SplitHostPort(addr)
+		if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast()) {
+			return nil, fmt.Errorf("transport: %s is not a local IP address; other hosts are reached only through Tor", addr)
+		}
+	} else {
 		p, err := proxy.SOCKS5("tcp", socks, nil, proxy.Direct)
 		if err != nil {
 			return nil, err

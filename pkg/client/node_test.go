@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"palagos/pkg/identity"
 	"palagos/pkg/protocol"
+	"palagos/pkg/transport"
 )
 
 // These tests drive the engine without a network: deliver hands one node's outgoing packets
@@ -38,15 +40,19 @@ func befriend(t *testing.T, a, b *Node) {
 	}
 }
 
-// take returns the packets from waiting for to, and marks them as written, like a successful flush.
+// take returns the packets from waiting for to, and marks them as accepted, like a successful flush.
 func take(from, to *Node) [][]byte {
 	from.mu.Lock()
 	defer from.mu.Unlock()
 	c := from.st.Contacts[to.me]
-	queued, msgs, pkts := from.outgoing(to.me, c)
-	c.Queue = c.Queue[len(queued):]
+	pkts, msgs := from.outgoing(to.me, c)
 	for _, i := range msgs {
-		c.Messages[i].Sent = true
+		if i < 0 {
+			c.Queue = c.Queue[1:]
+		} else {
+			c.Messages[i].Sent = true
+			delete(c.Sealed, i)
+		}
 	}
 	from.save()
 	return pkts
@@ -118,8 +124,8 @@ func TestPacketsFromStrangersAreDropped(t *testing.T) {
 	}
 }
 
-// A crash after encrypting but before writing must not reuse message keys: the advanced ratchet is
-// saved before anything leaves, so the retry uses a new key.
+// A crash after encrypting but before the packet is accepted must not reuse a message key: the
+// packet is saved before anything leaves, and the retry sends that same packet.
 func TestCrashBeforeWriteDoesNotReuseKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "a.json")
 	a, b := newNode(t, path), newNode(t, "")
@@ -128,7 +134,7 @@ func TestCrashBeforeWriteDoesNotReuseKeys(t *testing.T) {
 	deliver(a, b) // Init
 	deliver(b, a) // Resp
 	a.mu.Lock()
-	_, _, lost := a.outgoing(b.me, a.st.Contacts[b.me]) // encrypted, then the process dies
+	lost, _ := a.outgoing(b.me, a.st.Contacts[b.me]) // encrypted, maybe sent, then the process dies
 	a.mu.Unlock()
 	a.Close() // the process died
 
@@ -137,14 +143,14 @@ func TestCrashBeforeWriteDoesNotReuseKeys(t *testing.T) {
 	if len(lost) != 1 || len(retry) != 1 {
 		t.Fatalf("got %d and %d packets", len(lost), len(retry))
 	}
-	l, _ := protocol.Parse(lost[0])
-	r, _ := protocol.Parse(retry[0])
-	if bytes.Equal(l.Body[:40], r.Body[:40]) {
-		t.Fatal("retry reused the ratchet position of the lost packet")
+	if !bytes.Equal(lost[0], retry[0]) {
+		t.Fatal("the retry encrypted the message again")
 	}
-	b.receive(retry[0])
-	b.receive(lost[0]) // even if the lost packet surfaces later, both decrypt
-	if got := texts(t, b, a); len(got) != 2 {
+	b.receive(lost[0])
+	b.receive(retry[0]) // both copies arrive: the duplicate is discarded
+	a.Send(b.me, "second")
+	deliver(a, b)
+	if got := texts(t, b, a); strings.Join(got, ",") != "first,second" {
 		t.Fatalf("b received %q", got)
 	}
 }
@@ -294,5 +300,55 @@ func TestContactAndMessageLimits(t *testing.T) {
 	deliver(a, b)
 	if got := texts(t, b, a); len(got) != 1 || len(got[0]) != MaxMessage {
 		t.Fatal("largest message not delivered")
+	}
+}
+
+// A packet the relay refuses stays unsent and is sent again, identical, until accepted.
+func TestRefusedPacketsAreResentIdentical(t *testing.T) {
+	a, b := newNode(t, ""), newNode(t, "")
+	befriend(t, a, b)
+	a.Send(b.me, "1")
+	deliver(a, b)
+	deliver(b, a)
+	deliver(a, b)
+
+	near, far := net.Pipe()
+	defer near.Close()
+	a.cfg.Relay, a.relay = "relay", newLink(transport.NewConn(near))
+	go a.serve(a.relay)
+	relay, data := transport.NewConn(far), make(chan []byte, 2)
+	go func() { // registers a's contacts, refuses the first message, accepts the next
+		for refused := false; ; {
+			p, err := relay.Recv()
+			if err != nil {
+				return
+			}
+			receipt := transport.Accepted
+			if pkt, _ := protocol.Parse(p); pkt.Type == protocol.TypeData {
+				data <- p
+				if !refused {
+					receipt, refused = transport.Refused, true
+				}
+			}
+			relay.Send(receipt)
+		}
+	}()
+
+	a.Send(b.me, "2")
+	a.flush(context.Background())
+	if msgs, _ := a.Messages(b.me); msgs[1].Sent {
+		t.Fatal("a refused message was marked sent")
+	}
+	a.flush(context.Background())
+	if msgs, _ := a.Messages(b.me); !msgs[1].Sent {
+		t.Fatal("an accepted message was not marked sent")
+	}
+	first, second := <-data, <-data
+	if !bytes.Equal(first, second) {
+		t.Fatal("the message was encrypted again")
+	}
+	b.receive(second)
+	if got := texts(t, b, a); strings.Join(got, ",") != "1,2" {
+		t.Fatalf("b received %q", got)
 	}
 }

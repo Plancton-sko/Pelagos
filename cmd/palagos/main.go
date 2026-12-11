@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -35,21 +34,17 @@ Relay mode (-relay) sends through a store-and-forward relay, so contacts need no
 the same time. Without -relay, the client runs in direct mode: it publishes an onion service
 through Tor's control port and connects straight to each contact's address.
 
-Set PALAGOS_PASSPHRASE to encrypt the state file. PALAGOS_RELAY sets the default for -relay.
+Set PALAGOS_PASSPHRASE to encrypt the state file. PALAGOS_RELAY sets the default for -relay, and
+PALAGOS_RELAY_KEY is the relay's access key if it has one. For a window instead of a browser tab,
+use palagos-gui.
 
 Flags:
 `
 
 func main() {
-	home, _ := os.UserHomeDir()
-	cfg := client.Config{Passphrase: os.Getenv("PALAGOS_PASSPHRASE"), Logf: log.Printf}
-	flag.StringVar(&cfg.State, "state", filepath.Join(home, ".palagos", "default.json"), "state file; use one per profile")
-	flag.StringVar(&cfg.Relay, "relay", os.Getenv("PALAGOS_RELAY"), "relay address (host:port); empty for direct mode")
-	flag.StringVar(&cfg.Socks, "socks", "127.0.0.1:9050", "Tor SOCKS5 proxy; empty connects without Tor (testing only)")
-	flag.StringVar(&cfg.Listen, "listen", "127.0.0.1:0", "direct mode: local address for incoming peers")
-	flag.StringVar(&cfg.Control, "tor-control", "127.0.0.1:9051", "direct mode: Tor control port; empty to not publish an onion service")
-	flag.StringVar(&cfg.ControlPassword, "tor-password", "", "Tor control port password, if Tor requires one")
-	httpAddr := flag.String("http", "127.0.0.1:4040", "serve: address of the web UI and API")
+	cfg := client.Flags(flag.CommandLine)
+	cfg.Logf = log.Printf
+	httpAddr := flag.String("http", "127.0.0.1:4040", "serve: loopback address of the web UI and API")
 	flag.Usage = func() { fmt.Fprint(os.Stderr, usage); flag.PrintDefaults() }
 	flag.Parse()
 	args := flag.Args()
@@ -58,7 +53,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	n, err := client.Open(cfg)
+	n, err := client.Open(*cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -68,7 +63,7 @@ func main() {
 	switch {
 	case args[0] == "id":
 		fmt.Printf("Fingerprint:  %s\nContact code: %s\n", n.Fingerprint(), n.Code())
-		if cfg.Relay == "" {
+		if n.Status().Mode == "direct" {
 			fmt.Println("\nDirect mode: the code includes your address once `palagos serve` or `palagos chat` has run.")
 		}
 	case args[0] == "add" && len(args) == 3:
@@ -143,6 +138,9 @@ func serve(ctx context.Context, n *client.Node, addr string) {
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if !l.Addr().(*net.TCPAddr).IP.IsLoopback() {
+		log.Fatal("-http must be a loopback address: the API is plain HTTP. Reach it from elsewhere through an SSH tunnel or a TLS reverse proxy.")
 	}
 	token := rand.Text()
 	srv := &http.Server{Handler: n.Handler(token), ReadHeaderTimeout: 10 * time.Second}

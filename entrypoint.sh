@@ -13,7 +13,15 @@ SocksPort 0
 EOF
 tor -f /etc/tor/torrc --quiet &
 
+# Access key: generated once and kept in the data volume, unless PALAGOS_RELAY_KEY is set
+# (set it to "" for an open relay that anyone may use).
+if [ -z "${PALAGOS_RELAY_KEY+set}" ]; then
+	[ -s /var/lib/palagos/relay.key ] || (umask 077; head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' > /var/lib/palagos/relay.key)
+	export PALAGOS_RELAY_KEY="$(cat /var/lib/palagos/relay.key)"
+fi
+
 while [ ! -s /var/lib/tor/palagos/hostname ]; do sleep 1; done
 echo "Relay address: $(cat /var/lib/tor/palagos/hostname):9090"
+echo "Relay key:     ${PALAGOS_RELAY_KEY:-(none: open relay)}"
 
 exec palagos-server -addr 0.0.0.0:8080 -data /var/lib/palagos/mailbox.json

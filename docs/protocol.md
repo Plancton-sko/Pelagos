@@ -21,6 +21,7 @@ The first 74 bytes are the **prefix**. The relay reads only the recipient finger
 | Init | `a` (32, X25519) ‖ Ed25519 signature over `prefix ‖ a` |
 | Resp | `b` (32, X25519) ‖ Ed25519 signature over `prefix ‖ b ‖ a` |
 | Data | `DHs` (32) ‖ `PN` (4) ‖ `N` (4) ‖ nonce (24) ‖ XChaCha20-Poly1305 ciphertext, AD = `prefix ‖ DHs ‖ PN ‖ N` |
+| Allow (4) | To the relay only, with recipient = sender: the fingerprints (32 bytes each) of the sender's contacts, who may queue packets for it |
 
 Data packets carry no signature: the AEAD under a key only the two peers hold already authenticates them, and the absence of signatures keeps conversations deniable.
 
@@ -46,20 +47,28 @@ See `docs/math.md`: §5 covers the Double Ratchet KDFs and §6 the handling of s
 
 ## 4. Transport
 
-Each frame is a 4-byte length followed by the payload, at most 64 KiB. Over a relay connection, two special frames exist:
+Each frame is a 4-byte length followed by the payload, at most 64 KiB. Besides packets, two kinds of frame exist, on relay and direct connections alike:
 
 | Frame | Meaning |
 |---|---|
 | empty | keep-alive, sent every 2 minutes; a connection silent for 4.5 minutes is dropped |
-| 1 byte | acknowledges the oldest packet the relay delivered on this connection |
+| 1 byte | receipt for the oldest packet not yet answered on this connection: `1` accepted, `2` refused |
+
+Every packet is answered with a receipt, in order. **Accepted** means the receiver has stored the packet durably: the relay once it is on disk, a client once it has processed and saved it. **Refused** means it will not store it now (full mailbox, quota, a sender who is not a contact); the sender keeps the packet and tries again later.
+
+A message is encrypted once. The resulting packet is saved, and sent again, byte for byte, until it is accepted, so retries never advance the ratchet; a duplicate that does get through fails decryption as a replay. A message shows as sent only once accepted.
 
 ## 5. Relay
 
 1. The relay sends a 32-byte random challenge.
-2. The client answers with `public key (32) ‖ Ed25519 signature over "palagos-v1-relay-login" ‖ challenge`.
-3. The relay then delivers, in order, every packet queued for that fingerprint, followed by new ones as they arrive. It deletes a packet only once the client acknowledges it, after the client has processed and saved it. Delivery is therefore at-least-once; duplicates fail decryption harmlessly.
+2. The client answers with `public key (32) ‖ Ed25519 signature over "palagos-v1-relay-login" ‖ challenge ‖ relay key`. The relay key is an optional secret (`PALAGOS_RELAY_KEY`); a relay without one uses the empty string.
+3. The relay confirms with an empty frame, or closes the connection.
+4. The client sends an Allow packet listing its contacts, again whenever it adds one.
+5. The relay delivers, in order, every packet queued for that fingerprint, followed by new ones as they arrive. It deletes a packet once the client's receipt arrives. Delivery is at-least-once in both directions.
 
-Limits: 1000 packets per recipient, 256 MiB in total, 72 hours per packet. A full mailbox refuses new packets instead of evicting queued ones, so flooding it cannot erase messages already waiting. With `-data`, queued packets survive relay restarts.
+The relay accepts a packet only if its sender fingerprint is the one that logged in and, once the recipient has sent an Allow list, the sender is on it. Until then anyone may queue packets for the recipient, so that a first message can wait for someone who has never connected; the client refuses those from non-contacts when it fetches them.
+
+Limits: 1000 packets per recipient, of which 250 from any one sender; 256 MiB in total; 72 hours per packet. A full mailbox refuses new packets instead of evicting queued ones. With `-data`, mailboxes and Allow lists are written to disk (atomically, at most 50 ms after a packet arrives) before the sender's receipt.
 
 ## 6. Client state file
 

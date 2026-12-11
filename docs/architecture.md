@@ -1,8 +1,8 @@
 # Palagos Architecture
 
 ```text
- palagos CLI      web UI (browser)      native app (Flutter / Swift / Kotlin / C++)
-     │                  │                         │ libpalagos (pkg/bridge, c-shared)
+ palagos CLI   palagos-gui window / browser   native app (Flutter / Swift / Kotlin / C++)
+     │                  │ web UI                  │ libpalagos (pkg/bridge, c-shared)
      │                  └──── HTTP API + token ───┤
      ▼                                            ▼
 ┌─────────────────────────── pkg/client: Node ───────────────────────────┐
@@ -31,6 +31,7 @@
 | `pkg/relay` | The relay server, plus the client side of its login. |
 | `pkg/client` | `Node`, the engine; `Handler`, the HTTP API and the embedded web UI. |
 | `pkg/bridge` | C exports (`Palagos_Start`, `Palagos_Stop`, `Palagos_Free`) that run a `Node` and its HTTP API inside a native app. |
+| `cmd/palagos-gui` | The desktop app: the engine and the web UI in a GTK/WebKitGTK window on Linux (the default browser elsewhere, for now). An encrypted profile is unlocked in the window (`client.Locked`). |
 | `internal/fsutil` | Atomic, fsynced file replacement for the state file and the relay's mailboxes; the profile lock. |
 
 ## How a message travels
