@@ -9,14 +9,20 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"palagos/pkg/relay"
+	"palagos/pkg/transport"
 )
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "listen address; point the Tor onion service here")
 	data := flag.String("data", "", "file that keeps queued packets across restarts; empty keeps them in memory")
+	probe := flag.String("probe", "", "check that a relay answers at this address, then exit: for health checks")
 	flag.Parse()
+	if *probe != "" {
+		os.Exit(check(*probe))
+	}
 
 	r, err := relay.New(*data)
 	if err != nil {
@@ -37,4 +43,22 @@ func main() {
 	if err := r.Maintain(ctx); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// check returns 0 if a relay at addr sends its login challenge within 5 seconds.
+func check(addr string) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := transport.Dial(ctx, addr, "")
+	if err != nil {
+		log.Print(err)
+		return 1
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	if challenge, err := c.Recv(); err != nil || len(challenge) != 32 {
+		log.Printf("relay at %s did not answer: %v", addr, err)
+		return 1
+	}
+	return 0
 }

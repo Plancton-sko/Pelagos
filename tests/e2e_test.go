@@ -126,6 +126,26 @@ func TestRelayNeverOnlineTogether(t *testing.T) {
 	})
 }
 
+// Bob installs the app and connects before adding Alice, whose first message is already waiting:
+// her handshake must wait at the relay until he adds her, not be lost.
+func TestFirstContactBeforeAdding(t *testing.T) {
+	relayAddr, dir := startRelay(t), t.TempDir()
+	alice, bob := open(t, dir, "alice", relayAddr), open(t, dir, "bob", relayAddr)
+	if _, err := alice.AddContact("bob", bob.Code()); err != nil {
+		t.Fatal(err)
+	}
+	send(t, alice, "bob", "oi bob")
+	defer run(alice)()
+	time.Sleep(300 * time.Millisecond)
+	defer run(bob)()
+	time.Sleep(300 * time.Millisecond) // Bob logs in and registers no contacts
+	if _, err := bob.AddContact("alice", alice.Code()); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "bob to get alice's first message", func() bool { return conversation(bob, "alice") == "in:oi bob" })
+	eventually(t, "alice's message to be marked sent", func() bool { return conversation(alice, "bob") == "out:oi bob" })
+}
+
 // Both send their first message at the same moment, so both start a handshake.
 func TestSimultaneousHandshakes(t *testing.T) {
 	relayAddr, dir := startRelay(t), t.TempDir()

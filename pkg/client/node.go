@@ -40,10 +40,10 @@ type Config struct {
 }
 
 const (
-	// A handshake left unanswered this long is restarted, e.g. after the relay expired our Init.
-	handshakeRetry = 6 * time.Hour
+	// A handshake left unanswered this long is restarted: the relay has expired our Init.
+	handshakeRetry = relay.MailboxTTL
 	// MaxMessage bounds a message's size, well under a transport frame once encrypted.
-	MaxMessage = 32 << 10
+	MaxMessage = protocol.MaxMessage
 	// maxBatch bounds the messages sent per attempt.
 	maxBatch = 100
 	// maxContacts keeps our contact list within one frame when registering it with the relay.
@@ -415,8 +415,9 @@ func (n *Node) outgoing(fp identity.Fingerprint, c *contact) (pkts [][]byte, msg
 	return pkts, msgs
 }
 
-// register gives the relay our contact list: only contacts may queue packets for us. It runs
-// again after each login and each new contact.
+// register gives the relay our contact list: only contacts may queue packets for us, and the
+// relay delivers nothing before it has the list. It runs again after each login and each new
+// contact.
 func (n *Node) register(ctx context.Context) {
 	n.mu.Lock()
 	l, count := n.relay, len(n.st.Contacts)
@@ -429,11 +430,13 @@ func (n *Node) register(ctx context.Context) {
 		fps = append(fps, fp[:]...)
 	}
 	n.mu.Unlock()
-	if n.transmit(ctx, l, [][]byte{(&protocol.Packet{Type: protocol.TypeAllow, From: n.me, To: n.me, Body: fps}).Marshal()})[0] {
-		n.mu.Lock()
-		n.registered, n.allowed = l, count
-		n.mu.Unlock()
+	if !n.transmit(ctx, l, [][]byte{(&protocol.Packet{Type: protocol.TypeAllow, From: n.me, To: n.me, Body: fps}).Marshal()})[0] {
+		n.cfg.Logf("relay: our contact list was not accepted; retrying")
+		return
 	}
+	n.mu.Lock()
+	n.registered, n.allowed = l, count
+	n.mu.Unlock()
 }
 
 // link is a connection we send packets on; its reader hands the receipts over to transmit.

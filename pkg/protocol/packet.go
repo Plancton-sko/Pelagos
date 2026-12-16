@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
+	"palagos/pkg/crypto"
 	"palagos/pkg/identity"
 )
 
@@ -20,6 +21,12 @@ const (
 	// TypeAllow, sent to the relay with To == From, lists the fingerprints (32 bytes each) that
 	// may queue packets for the sender: its contacts.
 	TypeAllow byte = 4
+)
+
+// MaxMessage bounds a message's plaintext, and MaxPacket the data packet that carries it.
+const (
+	MaxMessage = 32 << 10
+	MaxPacket  = PrefixSize + crypto.Overhead + MaxMessage
 )
 
 // PrefixSize is the clear-text prefix of every packet: version, type, epoch, sender, recipient.

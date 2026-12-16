@@ -51,7 +51,7 @@ Without `PALAGOS_RELAY`/`-relay`, the client runs in **direct mode**. It publish
 1. In Coolify: **New Resource → Public Repository** with this repository, build pack **Docker Compose**, then **Deploy**.
 2. In the logs: `Relay address: xxxxxxxx.onion:9090` and `Relay key: …`. Give both to your users (in the app under **Conexão**, or as `PALAGOS_RELAY` and `PALAGOS_RELAY_KEY`).
 
-The key is generated on first start and kept in the data volume; only clients that know it can log in. Set `PALAGOS_RELAY_KEY` in the compose file to choose it, or to `""` for an open relay. Each user's mailbox accepts packets only from their contacts.
+The key is generated on first start and kept in the data volume; only clients that know it can log in. Set `PALAGOS_RELAY_KEY` in the compose file to choose it, or to `""` for an open relay. Each user's mailbox accepts packets only from their contacts; anyone else can only leave a first handshake, which waits until the user adds them. In the container, Tor and the relay run unprivileged, and the container stops (so Docker restarts it) if either exits.
 
 The relay never sees keys or plaintext; [threat-model.md](docs/threat-model.md) lists the metadata it does see.
 
@@ -109,8 +109,8 @@ go test -race ./...                     # Go tests only
 | Stage | What it proves |
 |---|---|
 | 1. Static | `gofmt`, `go vet`, `go mod verify` |
-| 2. Go tests (`-race`) | Ratchet: either side sends first, out-of-order, forgery/replay leave the state intact, no forgery before the first message, persistence. Handshake forgeries rejected. Engine: retransmitted Init, crossed handshakes, peer reinstall, no key reuse after a crash, refused packets resent identical, offline retries, profile lock. Relay: receipts only once on disk, at-least-once delivery, restart, allow lists, quotas, spoofed senders, logins and access key. End to end: clients never online together, direct mode, encrypted state, unlocking from the UI, relay settings, the whole API. |
-| 3. Fuzzing | `Parse` and `Accept` never panic on arbitrary input |
+| 2. Go tests (`-race`) | Ratchet: either side sends first, out-of-order, forgery/replay leave the state intact, no forgery before the first message, persistence. Handshake forgeries rejected. Engine: retransmitted Init, crossed handshakes, peer reinstall, no key reuse after a crash, refused packets resent identical, offline retries, profile lock. Relay: receipts only once on disk, at-least-once delivery, restart, nothing delivered before the connection's allow list, strangers' handshakes held until they are added (and only signed ones), separate shares for contacts and strangers under a flood of 500 identities, quotas, rate limit, expiry sparing packets in flight, spoofed senders, logins and access key. End to end: a first message sent before the recipient has added its sender, clients never online together, direct mode, encrypted state, unlocking from the UI, relay settings, the whole API. |
+| 3. Fuzzing | `Parse` and `Accept` never panic on arbitrary input; the relay's `route` neither panics nor breaks its space accounting |
 | 4. Builds | CLI and relay; `scripts/release.sh` builds every release binary (linux, android, windows, darwin) and its checksum verifies; `libpalagos.so`; `palagos-gui` |
 | 5. CLI | `id`, `add`, `contacts`, `chat` between two profiles never online together, across a relay restart; encrypted state file |
 | 6. HTTP API | A profile in use is locked against a second process; token required, UI served with CSP, a conversation driven only through the API, matching safety numbers; a wrong relay key is reported |
@@ -118,9 +118,9 @@ go test -race ./...                     # Go tests only
 | 8. C library | A C program loads `libpalagos.so`, `Palagos_Start` serves the API |
 | 9. Direct mode | Two clients converse with no relay |
 | 10. Real Tor | Relay behind an onion service, then direct mode between two onion services created through the control port (SAFECOOKIE authentication) |
-| 11. Docker | `docker build` |
+| 11. Docker | `docker build`; volumes left owned by root are handed over with the same address and key; Tor and the relay run as `palagos`; the health check passes; `docker stop` is clean; the container exits when Tor dies |
 
-Last full run (2026-12-10, with receipts, allow lists and the desktop app of [ADR 0006](docs/decisions/0006-receipts-and-desktop-app.md), Tor 0.4.9.18): every stage passed except Docker, skipped because the daemon was not running. The desktop window was also checked by hand in WebKitGTK 2.54: conversation list and passphrase screen.
+Last full run (2026-12-16, with the relay rules of [ADR 0007](docs/decisions/0007-strangers-held-and-relay-limits.md), Tor 0.4.9.18): every stage passed except Docker, skipped because the daemon was not running; the container checks of stage 11 have not run yet. The desktop window was last checked by hand on 2026-12-10, in WebKitGTK 2.54: conversation list and passphrase screen.
 
 The CI workflow (`.github/workflows/check.yml`) runs `scripts/check.sh` with `SKIP_TOR=1` on every push, using the oldest Go version in `go.mod`, plus `govulncheck`; a second job includes real Tor, on pull requests and once a day.
 

@@ -1,0 +1,5 @@
+# Tor in the relay's container: an onion service in front of the relay, nothing else.
+DataDirectory /var/lib/tor
+HiddenServiceDir /var/lib/tor/palagos
+HiddenServicePort 9090 127.0.0.1:8080
+SocksPort 0

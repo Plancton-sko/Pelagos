@@ -7,7 +7,7 @@ Version 3. Integers are big-endian. Each packet travels in one transport frame (
 ```text
  offset  size  field
       0     1  Version (3)
-      1     1  Type: 1 Init, 2 Resp, 3 Data
+      1     1  Type: 1 Init, 2 Resp, 3 Data, 4 Allow
       2     8  Epoch: session id (see §2)
      10    32  Sender fingerprint    = SHA-256(sender's Ed25519 public key)
      42    32  Recipient fingerprint = SHA-256(recipient's Ed25519 public key)
@@ -39,7 +39,7 @@ Alice                                                   Bob
 - Either side can send as soon as it holds the session (see `docs/math.md` §5).
 - A contact keeps up to 4 sessions. Data packets name theirs by epoch; messages are sent on the session with the highest epoch. If both sides start a handshake at the same time, both sessions get established and both sides converge on the newer one, without losing any message.
 - A retransmitted Init (same epoch) is answered with the stored Resp until the first Data packet of that session arrives. An Init older than every kept session is ignored.
-- An Init left unanswered for 6 hours is replaced by a new one, for example when the relay expired it.
+- An Init left unanswered for 72 hours, the time a relay keeps it, is replaced by a new one.
 
 ## 3. Message keys
 
@@ -63,12 +63,21 @@ A message is encrypted once. The resulting packet is saved, and sent again, byte
 1. The relay sends a 32-byte random challenge.
 2. The client answers with `public key (32) ‖ Ed25519 signature over "palagos-v1-relay-login" ‖ challenge ‖ relay key`. The relay key is an optional secret (`PALAGOS_RELAY_KEY`); a relay without one uses the empty string.
 3. The relay confirms with an empty frame, or closes the connection.
-4. The client sends an Allow packet listing its contacts, again whenever it adds one.
-5. The relay delivers, in order, every packet queued for that fingerprint, followed by new ones as they arrive. It deletes a packet once the client's receipt arrives. Delivery is at-least-once in both directions.
+4. The client sends an Allow packet listing its contacts, again whenever its contacts change.
+5. Only then does the relay deliver, in order, the packets queued for that fingerprint whose senders are on the list, followed by new ones as they arrive. It deletes a packet once the client's receipt arrives. Delivery is at-least-once in both directions.
 
-The relay accepts a packet only if its sender fingerprint is the one that logged in and, once the recipient has sent an Allow list, the sender is on it. Until then anyone may queue packets for the recipient, so that a first message can wait for someone who has never connected; the client refuses those from non-contacts when it fetches them.
+The relay accepts a packet only if its sender fingerprint is the one that logged in. Then:
 
-Limits: 1000 packets per recipient, of which 250 from any one sender; 256 MiB in total; 72 hours per packet. A full mailbox refuses new packets instead of evicting queued ones. With `-data`, mailboxes and Allow lists are written to disk (atomically, at most 50 ms after a packet arrives) before the sender's receipt.
+- From one of the recipient's **contacts** (on its Allow list), any packet: at most 250 queued per sender and 1000 per mailbox.
+- From a **stranger** (anyone else, or anyone before the recipient's first Allow list), only an Init whose signature the relay verifies with the key the sender logged in with: at most 2 per sender and 32 per mailbox. It **waits**, undelivered, until the recipient puts its sender on the list, so that a first message can wait for someone who has not added its sender yet, or has never connected.
+
+Limits:
+- 72 hours per packet;
+- 256 MiB in total, of which 16 MiB for strangers' Inits; allow lists and mailboxes count against the contacts' share;
+- data packets no larger than a 32 KiB message needs;
+- 300 packets at once per connection, then 20 per second.
+
+A refused packet stays with its sender, which retries. A full mailbox refuses new packets instead of evicting queued ones. With `-data`, mailboxes and Allow lists are written to disk (atomically, at most 50 ms after a packet arrives) before the sender's receipt.
 
 ## 6. Client state file
 

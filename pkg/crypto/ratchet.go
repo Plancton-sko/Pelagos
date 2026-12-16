@@ -21,6 +21,8 @@ import (
 const (
 	// HeaderSize is the ratchet header carried in clear with each message: DH public key, PN, N.
 	HeaderSize = 32 + 4 + 4
+	// Overhead is what encryption adds to a message: header, nonce and authentication tag.
+	Overhead = HeaderSize + chacha20poly1305.NonceSizeX + chacha20poly1305.Overhead
 	// MaxSkip bounds how many message keys a single incoming message can make us derive and store.
 	MaxSkip = 1000
 	// MaxStored bounds the skipped keys kept in total; beyond it, arbitrary ones are forgotten.

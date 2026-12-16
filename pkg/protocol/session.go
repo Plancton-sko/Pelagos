@@ -70,6 +70,13 @@ func (h *Pending) Complete(peer ed25519.PublicKey, resp *Packet) (*Session, erro
 	return &Session{Epoch: h.Epoch, Ratchet: r}, nil
 }
 
+// CheckInit verifies that an Init is well formed and signed by its sender, whose public key is
+// peer. The relay uses it before holding a handshake from someone the recipient has not listed.
+func CheckInit(peer ed25519.PublicKey, p *Packet) error {
+	_, err := verify(peer, p, TypeInit, nil)
+	return err
+}
+
 // verify checks a handshake packet's signature and returns the ephemeral key it carries. The
 // signature covers the prefix (type, epoch, both fingerprints), the key and, for Resp, the Init's
 // key, so it cannot be replayed to another peer, session or handshake.

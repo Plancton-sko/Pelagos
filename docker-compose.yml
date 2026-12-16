@@ -1,7 +1,12 @@
 services:
   palagos-relay:
     build: .
-    restart: unless-stopped
+    restart: unless-stopped # also after Tor or the relay exits: the container stops with them
+    # The entrypoint only needs root to hand old volumes to the user palagos and to switch to it.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
     volumes:
       - tor_data:/var/lib/tor        # onion service key: keeps the .onion address stable
       - palagos_data:/var/lib/palagos # queued packets and the relay's access key

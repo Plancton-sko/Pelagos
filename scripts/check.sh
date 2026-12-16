@@ -91,9 +91,12 @@ stage "2. Unit and end-to-end tests (race detector)"
 go test -race -count=1 ./... | grep -v 'no test files'
 pass "go test -race ./..."
 
-stage "3. Fuzzing the packet parser and handshake"
-go test -run='^$' -fuzz=FuzzParse -fuzztime="${FUZZTIME:-10s}" ./pkg/protocol >"$TMP/fuzz.log" 2>&1 || { cat "$TMP/fuzz.log"; fail "fuzzing"; }
-pass "FuzzParse for ${FUZZTIME:-10s}: $(grep -o 'execs: [0-9]*' "$TMP/fuzz.log" | tail -1)"
+stage "3. Fuzzing the packet parser, the handshake and the relay"
+for target in FuzzParse:./pkg/protocol FuzzRoute:./pkg/relay; do
+	go test -run='^$' -fuzz="^${target%%:*}\$" -fuzztime="${FUZZTIME:-10s}" "${target#*:}" >"$TMP/fuzz.log" 2>&1 ||
+		{ cat "$TMP/fuzz.log"; fail "${target%%:*}"; }
+	pass "${target%%:*} for ${FUZZTIME:-10s}: $(grep -o 'execs: [0-9]*' "$TMP/fuzz.log" | tail -1)"
+done
 
 stage "4. Builds"
 go build -o "$TMP/palagos" ./cmd/palagos
@@ -246,6 +249,35 @@ stage "11. Docker image"
 if docker info >/dev/null 2>&1; then
 	docker build -q -t palagos-relay-check . >/dev/null
 	pass "docker build"
+	ctr=palagos-relay-check-$$ vt=palagos-check-tor-$$ vd=palagos-check-data-$$
+	trap 'docker rm -f $ctr >/dev/null 2>&1; docker volume rm -f $vt $vd >/dev/null 2>&1; cleanup' EXIT
+	relay_up() { # starts the container and prints its address and key
+		docker run -d --name $ctr -v $vt:/var/lib/tor -v $vd:/var/lib/palagos \
+			--security-opt no-new-privileges --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE \
+			--cap-add FOWNER --cap-add SETUID --cap-add SETGID palagos-relay-check >/dev/null
+		wait_for 150 "the container to print its address" sh -c "docker logs $ctr 2>&1 | grep -q 'Relay key'"
+		docker logs $ctr 2>&1 | grep -E 'Relay (address|key)'
+	}
+	# A volume as an image running as root left it: the address and key must survive the switch.
+	docker run --rm -v $vt:/var/lib/tor -v $vd:/var/lib/palagos --entrypoint sh palagos-relay-check -c \
+		'mkdir -p -m 700 /var/lib/tor/palagos && cd /var/lib/tor && timeout 20 tor --DataDirectory /var/lib/tor \
+			--HiddenServiceDir /var/lib/tor/palagos --HiddenServicePort "9090 127.0.0.1:8080" --SocksPort 0 --quiet;
+			head -c 16 /dev/urandom | od -An -tx1 | tr -d " \n" >/var/lib/palagos/relay.key; ls -ln /var/lib/tor/palagos' >/dev/null
+	before=$(relay_up)
+	[[ $(docker exec $ctr ps -o user,comm | grep -E 'tor|palagos-server' | awk '{print $1}' | sort -u) == palagos ]] ||
+		fail "tor and the relay must run as palagos: $(docker exec $ctr ps -o user,comm)"
+	wait_for 60 "the health check to pass" sh -c "docker inspect -f '{{.State.Health.Status}}' $ctr | grep -q healthy"
+	pass "root-owned volumes handed over; tor and the relay run as palagos; health check passes"
+	start=$SECONDS
+	docker stop $ctr >/dev/null
+	((SECONDS - start < 10)) || fail "docker stop took $((SECONDS - start)) s"
+	docker rm $ctr >/dev/null
+	[[ $(relay_up) == "$before" ]] || fail "address or key changed across restarts: $before"
+	pass "clean stop in $((SECONDS - start)) s; same address and key after a restart"
+	docker exec $ctr pkill -x tor
+	wait_for 20 "the container to stop when tor dies" sh -c "[ \$(docker inspect -f '{{.State.Running}}' $ctr) = false ]"
+	[[ $(docker inspect -f '{{.State.ExitCode}}' $ctr) == 1 ]] || fail "exit code after tor died"
+	pass "the container stops (exit 1) when tor dies, so that Docker restarts it"
 else
 	skip "Docker daemon not available"
 fi
