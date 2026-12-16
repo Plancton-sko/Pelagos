@@ -89,6 +89,8 @@ internal/fsutil/      durable atomic writes, profile lock
 tests/                end-to-end tests: real relay, real clients
 scripts/check.sh      full verification sequence (see Tests)
 scripts/ui_test.mjs   drives the web UI in headless Firefox
+scripts/release.sh    release binaries and their SHA256SUMS, in dist/
+.github/workflows/    CI: scripts/check.sh on every push; with real Tor daily and on pull requests
 docs/                 architecture, protocol, cryptography, math, threat model, ADRs
 ```
 
@@ -100,6 +102,7 @@ docs/                 architecture, protocol, cryptography, math, threat model, 
 scripts/check.sh                        # everything available on this machine
 TOR=/path/to/tor scripts/check.sh       # include real onion services (tor need not be installed)
 FUZZTIME=1m scripts/check.sh            # fuzz longer (default 10s)
+SKIP_TOR=1 scripts/check.sh             # leave out the real-Tor stage
 go test -race ./...                     # Go tests only
 ```
 
@@ -108,7 +111,7 @@ go test -race ./...                     # Go tests only
 | 1. Static | `gofmt`, `go vet`, `go mod verify` |
 | 2. Go tests (`-race`) | Ratchet: either side sends first, out-of-order, forgery/replay leave the state intact, no forgery before the first message, persistence. Handshake forgeries rejected. Engine: retransmitted Init, crossed handshakes, peer reinstall, no key reuse after a crash, refused packets resent identical, offline retries, profile lock. Relay: receipts only once on disk, at-least-once delivery, restart, allow lists, quotas, spoofed senders, logins and access key. End to end: clients never online together, direct mode, encrypted state, unlocking from the UI, relay settings, the whole API. |
 | 3. Fuzzing | `Parse` and `Accept` never panic on arbitrary input |
-| 4. Builds | CLI and relay; cross-compiles for linux/arm64, android/arm64, windows/amd64 and darwin/arm64; `libpalagos.so`; `palagos-gui` |
+| 4. Builds | CLI and relay; `scripts/release.sh` builds every release binary (linux, android, windows, darwin) and its checksum verifies; `libpalagos.so`; `palagos-gui` |
 | 5. CLI | `id`, `add`, `contacts`, `chat` between two profiles never online together, across a relay restart; encrypted state file |
 | 6. HTTP API | A profile in use is locked against a second process; token required, UI served with CSP, a conversation driven only through the API, matching safety numbers; a wrong relay key is reported |
 | 7. Web UI | Headless Firefox adds a contact, sends with Enter, sees replies and sent marks, shows hostile HTML as text, matching safety number, narrow layout |
@@ -118,6 +121,12 @@ go test -race ./...                     # Go tests only
 | 11. Docker | `docker build` |
 
 Last full run (2026-12-10, with receipts, allow lists and the desktop app of [ADR 0006](docs/decisions/0006-receipts-and-desktop-app.md), Tor 0.4.9.18): every stage passed except Docker, skipped because the daemon was not running. The desktop window was also checked by hand in WebKitGTK 2.54: conversation list and passphrase screen.
+
+The CI workflow (`.github/workflows/check.yml`) runs `scripts/check.sh` with `SKIP_TOR=1` on every push, using the oldest Go version in `go.mod`, plus `govulncheck`; a second job includes real Tor, on pull requests and once a day.
+
+## Releases
+
+Binaries are not kept in the repository. `scripts/release.sh <version>` builds them into `dist/` with `SHA256SUMS` and prints the `gh release create` command that publishes them as a GitHub release.
 
 ## Documentation
 

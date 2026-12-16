@@ -1,0 +1,3 @@
+# Local builds and release artifacts (see scripts/release.sh); binaries are published as releases.
+bin/
+dist/

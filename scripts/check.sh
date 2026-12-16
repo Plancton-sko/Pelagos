@@ -5,6 +5,7 @@
 #
 #   scripts/check.sh                 # TOR=/path/to/tor to use a tor binary outside PATH
 #   FUZZTIME=1m scripts/check.sh     # longer fuzzing (default 10s)
+#   SKIP_TOR=1 scripts/check.sh      # skip the real-Tor stage even if tor is installed
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PALAGOS_RELAY_KEY=check-relay-key # every relay and client below uses it
@@ -98,22 +99,18 @@ stage "4. Builds"
 go build -o "$TMP/palagos" ./cmd/palagos
 go build -o "$TMP/palagos-server" ./cmd/palagos-server
 pass "palagos, palagos-server"
-for target in linux/arm64 android/arm64 windows/amd64 darwin/arm64; do
-	GOOS=${target%/*} GOARCH=${target#*/} go build -o /dev/null ./cmd/palagos ./cmd/palagos-server
-done
-pass "cross-compiled for linux/arm64, android/arm64, windows/amd64, darwin/arm64"
+DIST="$TMP/dist" scripts/release.sh check >/dev/null 2>&1 || fail "scripts/release.sh"
+(cd "$TMP/dist" && sha256sum --quiet -c SHA256SUMS) || fail "release checksums"
+pass "release binaries for linux, android, windows and darwin, with SHA256SUMS ($(ls "$TMP/dist" | wc -l) files)"
 if command -v cc >/dev/null; then
 	go build -buildmode=c-shared -o "$TMP/libpalagos.so" ./pkg/bridge
 	pass "libpalagos.so (c-shared)"
 else
 	skip "libpalagos.so: no C compiler"
 fi
-for target in windows/amd64 darwin/arm64; do
-	GOOS=${target%/*} GOARCH=${target#*/} go build -o /dev/null ./cmd/palagos-gui
-done
 if pkg-config --exists gtk+-3.0 webkit2gtk-4.1 2>/dev/null; then
 	go build -o "$TMP/palagos-gui" ./cmd/palagos-gui
-	pass "palagos-gui (GTK/WebKitGTK window; browser fallback for windows/amd64, darwin/arm64)"
+	pass "palagos-gui (GTK/WebKitGTK window)"
 else
 	skip "palagos-gui on Linux: needs gtk+-3.0 and webkit2gtk-4.1 development files"
 fi
@@ -210,7 +207,9 @@ pass "conversation without a relay"
 
 stage "10. Real Tor: onion relay and onion peers"
 TOR=${TOR:-$(command -v tor || true)}
-if [[ -n $TOR ]]; then
+if [[ -n ${SKIP_TOR:-} ]]; then
+	skip "SKIP_TOR is set"
+elif [[ -n $TOR ]]; then
 	SOCKS=$(free_port) CONTROL=$(free_port) TOR_RELAY_PORT=$(free_port)
 	mkdir -m 700 "$TMP/tor"
 	cat >"$TMP/torrc" <<-EOF
